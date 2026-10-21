@@ -132,7 +132,6 @@ export const apiClient = {
           code: data.code,
           error: data.error || (res.status === 429 ? 'Too many attempts. Please wait.' : 'Unable to verify OTP. Please try again.'),
           remainingAttempts: data.remainingAttempts,
-          remainingCooldownHours: data.remainingCooldownHours,
           status: res.status,
         };
       }

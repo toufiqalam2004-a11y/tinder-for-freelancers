@@ -799,45 +799,19 @@ app.post('/api/auth/verify-otp', authLimiter, (req, res) => {
       db.users.update(user.id, user);
     }
 
-    // Device Binding Security (One account per active device, 72-hour cooldown for switching accounts)
+    // Device Binding (Track active device and account, allowing seamless account switching upon valid OTP)
     const rawDeviceId = req.body.deviceId || req.headers['x-device-id'];
     if (rawDeviceId) {
       const deviceId = String(rawDeviceId).trim();
       const binding = db.deviceBindings ? (db.deviceBindings.findById(deviceId) || db.deviceBindings.findOne((b) => b.deviceId === deviceId || b.id === deviceId)) : null;
-      const COOLDOWN_MS = 72 * 60 * 60 * 1000; // 72 hours
 
       if (binding) {
-        const boundAccountId = binding.boundUserId || binding.boundAccountId;
-        const boundPhone = binding.boundPhone;
-        const isSameAccount = boundAccountId === user.id || boundPhone === sanitizedPhone;
-
-        if (isSameAccount) {
-          // SAME ACCOUNT ON SAME DEVICE: Always allow! Regardless of 72h cooldown
-          binding.lastActiveAt = new Date(now).toISOString();
-          if (db.deviceBindings) db.deviceBindings.update(binding.id, binding);
-        } else {
-          // DIFFERENT ACCOUNT ON SAME DEVICE!
-          const boundTime = new Date(binding.boundAt || binding.createdAt || 0).getTime();
-          const elapsed = now - boundTime;
-
-          if (elapsed < COOLDOWN_MS) {
-            const remainingHours = Math.max(1, Math.ceil((COOLDOWN_MS - elapsed) / (60 * 60 * 1000)));
-            return res.status(403).json({
-              success: false,
-              code: 'DEVICE_COOLDOWN_ACTIVE',
-              error: `This device is bound to another account. You can switch accounts in ${remainingHours} hours.`,
-              remainingCooldownHours: remainingHours,
-            });
-          } else {
-            // Elapsed >= 72 hours: ALLOW new account binding
-            binding.boundUserId = user.id;
-            binding.boundAccountId = user.id;
-            binding.boundPhone = sanitizedPhone;
-            binding.boundAt = new Date(now).toISOString();
-            binding.lastActiveAt = new Date(now).toISOString();
-            if (db.deviceBindings) db.deviceBindings.update(binding.id, binding);
-          }
-        }
+        binding.boundUserId = user.id;
+        binding.boundAccountId = user.id;
+        binding.boundPhone = sanitizedPhone;
+        binding.boundAt = new Date(now).toISOString();
+        binding.lastActiveAt = new Date(now).toISOString();
+        if (db.deviceBindings) db.deviceBindings.update(binding.id, binding);
       } else if (db.deviceBindings) {
         // First-time device binding
         db.deviceBindings.insert({

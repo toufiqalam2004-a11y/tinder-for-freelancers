@@ -1,5 +1,6 @@
 import express from 'express';
 import { db } from '../database.js';
+import { activeSessions } from '../sessions.js';
 import { redditService } from '../services/redditService.js';
 import { youtubeService } from '../services/youtubeService.js';
 import { xService } from '../services/xService.js';
@@ -608,7 +609,194 @@ router.post('/applications', (req, res) => {
   res.json({ success: true, application: sanitized });
 });
 
-// 6b. GET & POST /api/preferences
+/**
+ * Trusted Server-Side Authentication Middleware for Application API Routes
+ * Enforces verified session token from activeSessions (backed by persistent store).
+ * Strictly ignores untrusted x-user-id, req.query.userId, or req.body.userId.
+ */
+export function requireVerifiedUser(req, res, next) {
+  const authHeader = req.headers['authorization'];
+  const token = authHeader && authHeader.startsWith('Bearer ') ? authHeader.split(' ')[1] : null;
+
+  if (!token) {
+    return res.status(401).json({
+      success: false,
+      error: 'Authentication required. Missing token.',
+    });
+  }
+
+  const session = activeSessions.get(token);
+  if (!session || Date.now() > session.expiresAt) {
+    if (session) activeSessions.delete(token);
+    return res.status(401).json({
+      success: false,
+      error: 'Invalid or expired session token.',
+    });
+  }
+
+  const user = db.users.findOne((u) => u.id === session.userId);
+  if (user && user.status === 'banned') {
+    if (user.banType === 'temporary' && user.banUntil && Date.now() >= new Date(user.banUntil).getTime()) {
+      user.status = 'active';
+      user.banType = null;
+      user.banUntil = null;
+      db.users.update(user.id, user);
+    } else {
+      return res.status(403).json({ success: false, error: 'USER_BANNED' });
+    }
+  }
+
+  req.authenticatedUserId = session.userId;
+  req.user = { id: session.userId, phone: session.phone };
+  next();
+}
+
+export const ALLOWED_APPLICATION_STATUSES = [
+  'saved',
+  'draft',
+  'applied',
+  'viewed',
+  'replied',
+  'interview',
+  'shortlisted',
+  'negotiation',
+  'hired',
+  'rejected',
+  'closed',
+  'accepted',
+];
+
+export const ALLOWED_STATUS_TRANSITIONS = {
+  saved: ['saved', 'draft', 'applied', 'interview', 'accepted', 'rejected', 'closed'],
+  draft: ['draft', 'saved', 'applied', 'rejected', 'closed'],
+  applied: ['applied', 'viewed', 'replied', 'interview', 'shortlisted', 'negotiation', 'hired', 'accepted', 'rejected', 'closed'],
+  viewed: ['viewed', 'applied', 'replied', 'interview', 'shortlisted', 'negotiation', 'hired', 'accepted', 'rejected', 'closed'],
+  replied: ['replied', 'viewed', 'interview', 'shortlisted', 'negotiation', 'hired', 'accepted', 'rejected', 'closed'],
+  interview: ['interview', 'viewed', 'replied', 'shortlisted', 'negotiation', 'hired', 'accepted', 'rejected', 'closed'],
+  shortlisted: ['shortlisted', 'interview', 'negotiation', 'hired', 'accepted', 'rejected', 'closed'],
+  negotiation: ['negotiation', 'interview', 'shortlisted', 'hired', 'accepted', 'rejected', 'closed'],
+  hired: ['hired', 'negotiation', 'closed', 'rejected', 'accepted'],
+  accepted: ['accepted', 'hired', 'negotiation', 'closed', 'rejected'],
+  rejected: ['rejected', 'applied', 'interview', 'shortlisted', 'negotiation', 'hired', 'accepted', 'closed'],
+  closed: ['closed', 'applied', 'interview', 'shortlisted', 'negotiation', 'hired', 'accepted', 'rejected'],
+};
+
+// 6a. DELETE /api/applications/:id - Delete application or unsave job (IDOR Protected & Authenticated)
+router.delete('/applications/:id', requireVerifiedUser, (req, res) => {
+  const { id } = req.params;
+  const cleanId = sanitizeString(id, 80);
+  if (!cleanId) {
+    return res.status(400).json({ success: false, error: 'Valid application id is required.' });
+  }
+
+  // Reject unauthenticated requests before reading or modifying application records
+  const app = db.applications.findById(cleanId);
+  if (!app) {
+    return res.status(404).json({ success: false, error: 'Application not found.' });
+  }
+
+  // Strict ownership check: target application owner must match authenticated user
+  if (app.userId !== req.authenticatedUserId) {
+    return res.status(403).json({ success: false, error: 'Access denied. You do not own this application.' });
+  }
+
+  db.applications.delete(cleanId);
+  return res.json({ success: true, message: 'Application deleted successfully.', deletedId: cleanId });
+});
+
+// 6b. PATCH /api/applications/:id - Update application status or notes (IDOR Protected & Authenticated)
+router.patch('/applications/:id', requireVerifiedUser, (req, res) => {
+  const { id } = req.params;
+  const cleanId = sanitizeString(id, 80);
+  if (!cleanId) {
+    return res.status(400).json({ success: false, error: 'Valid application id is required.' });
+  }
+
+  // Reject unauthenticated requests before reading or modifying application records
+  const app = db.applications.findById(cleanId);
+  if (!app) {
+    return res.status(404).json({ success: false, error: 'Application not found.' });
+  }
+
+  // Strict ownership check: target application owner must match authenticated user
+  if (app.userId !== req.authenticatedUserId) {
+    return res.status(403).json({ success: false, error: 'Access denied. You do not own this application.' });
+  }
+
+  const updates = {};
+  const currentStatus = (app.status || 'applied').toLowerCase();
+
+  // Validate allowed status transitions
+  if (req.body.status !== undefined) {
+    if (typeof req.body.status !== 'string') {
+      return res.status(400).json({ success: false, error: 'Status must be a string.' });
+    }
+    const targetStatus = req.body.status.trim().toLowerCase();
+    if (!ALLOWED_APPLICATION_STATUSES.includes(targetStatus)) {
+      return res.status(400).json({
+        success: false,
+        error: `Invalid application status. Allowed values: ${ALLOWED_APPLICATION_STATUSES.join(', ')}`,
+      });
+    }
+
+    const allowedNext = ALLOWED_STATUS_TRANSITIONS[currentStatus];
+    if (allowedNext && !allowedNext.includes(targetStatus)) {
+      return res.status(400).json({
+        success: false,
+        error: `Invalid status transition from '${currentStatus}' to '${targetStatus}'.`,
+      });
+    }
+
+    updates.status = targetStatus;
+
+    if (targetStatus !== currentStatus) {
+      const history = Array.isArray(app.statusHistory) ? [...app.statusHistory] : [];
+      history.unshift({
+        status: targetStatus,
+        timestamp: new Date().toISOString(),
+        note: req.body.statusNote ? sanitizeString(req.body.statusNote, 500) : `Status updated to ${targetStatus}`,
+      });
+      updates.statusHistory = history;
+    }
+  }
+
+  // Validate accepted update fields
+  if (req.body.statusNote !== undefined) {
+    updates.statusNote = sanitizeString(req.body.statusNote, 500);
+  }
+  if (req.body.notes !== undefined) {
+    updates.notes = sanitizeString(req.body.notes, 2000);
+  }
+  if (req.body.draftPitch !== undefined) {
+    updates.draftPitch = sanitizeString(req.body.draftPitch, 4000);
+  }
+  if (req.body.pitch !== undefined) {
+    updates.pitch = sanitizeString(req.body.pitch, 4000);
+  }
+  if (req.body.message !== undefined && !app.sentAt) {
+    updates.message = sanitizeString(req.body.message, 4000);
+  }
+
+  if (Object.keys(updates).length === 0) {
+    return res.status(400).json({ success: false, error: 'No valid update fields provided.' });
+  }
+
+  // Never allow client to overwrite immutable identifiers or ownership
+  delete updates.id;
+  delete updates.userId;
+  delete updates.user_id;
+  delete updates.jobId;
+  delete updates.createdAt;
+  delete updates.sentAt;
+
+  updates.updatedAt = new Date().toISOString();
+
+  const updated = db.applications.update(cleanId, updates);
+  return res.json({ success: true, application: updated });
+});
+
+// 6c. GET & POST /api/preferences
+
 router.get('/preferences', (req, res) => {
   const preferences = db.preferences.findOne((p) => p.userId === req.userId) || {
     userId: req.userId,
