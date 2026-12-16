@@ -11,6 +11,7 @@ import { createJob } from '../data/models.js';
 import { addJob } from '../data/storage.js';
 import { calculateProfileMatch, extractJobAttributes } from '../services/jobClassifier';
 import { isValidUrl } from '../utils/validators';
+import { apiClient } from '../services/apiClient';
 
 const ManualImport = () => {
   const navigate = useNavigate();
@@ -66,6 +67,7 @@ const ManualImport = () => {
       });
 
       addJob(newJob);
+      await apiClient.createJob(newJob).catch(() => {});
       toast.success('Job imported successfully!');
       navigate('/jobs');
       

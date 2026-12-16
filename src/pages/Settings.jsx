@@ -30,7 +30,9 @@ import {
   deleteAccount,
   getAutoDeletePreference,
   setAutoDeletePreference,
+  syncPreferencesFromServer,
 } from '../data/storage.js';
+import { apiClient } from '../services/apiClient';
 import Modal from '../components/Modal';
 import { APP_CONFIG } from '../utils/constants';
 import toast from 'react-hot-toast';
@@ -56,6 +58,23 @@ const Settings = () => {
   const [workspaces, setWorkspaces] = useState(() => getWorkspaces());
   const [sourceHealth, setSourceHealth] = useState(() => getSourceHealthList());
   const [showAboutModal, setShowAboutModal] = useState(false);
+  const [backendHealth, setBackendHealth] = useState(null);
+
+  useEffect(() => {
+    let mounted = true;
+    apiClient.getHealth().then((h) => {
+      if (mounted && h) setBackendHealth(h);
+    }).catch(() => {});
+    syncPreferencesFromServer().then((prefs) => {
+      if (mounted && prefs) {
+        setPreferences(prefs);
+        setAutoDeleteEnabled(Boolean(prefs.autoDeleteApplicationsAfter7Days));
+      }
+    }).catch(() => {});
+    return () => {
+      mounted = false;
+    };
+  }, []);
 
   const isPlusOrPro = subscriptionService.isPlus() || subscriptionService.isPro();
   const [autoDeleteEnabled, setAutoDeleteEnabled] = useState(() => {
@@ -470,34 +489,52 @@ const Settings = () => {
                   <Shield size={14} className="text-primary" />
                   Backend Architecture Status
                 </span>
-                <span className="text-[10px] font-bold text-emerald-600 dark:text-emerald-400 bg-emerald-500/10 px-2 py-0.5 rounded-full">
-                  ● Healthy
+                <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
+                  backendHealth?.backend === 'connected'
+                    ? 'text-emerald-600 dark:text-emerald-400 bg-emerald-500/10'
+                    : 'text-amber-600 dark:text-amber-400 bg-amber-500/10'
+                }`}>
+                  {backendHealth?.backend === 'connected' ? '● Healthy' : '● Demo Fallback'}
                 </span>
               </div>
               <div className="grid grid-cols-2 gap-2 text-[11px] text-text-secondary">
                 <div className="flex justify-between py-1 border-b border-border/50">
                   <span>Backend API:</span>
-                  <span className="font-semibold text-text-primary">Connected (Port 5000)</span>
+                  <span className="font-semibold text-text-primary">
+                    {backendHealth?.backend === 'connected' ? 'Connected' : 'Local Fallback'}
+                  </span>
                 </div>
                 <div className="flex justify-between py-1 border-b border-border/50">
                   <span>Database:</span>
-                  <span className="font-semibold text-text-primary">Active (JSON Engine)</span>
+                  <span className="font-semibold text-text-primary">
+                    {backendHealth?.databaseEngine === 'supabase'
+                      ? (backendHealth?.postgresConnected ? 'Supabase PostgreSQL' : 'JSON Fallback')
+                      : 'JSON Engine'}
+                  </span>
                 </div>
                 <div className="flex justify-between py-1 border-b border-border/50">
                   <span>Reddit API:</span>
-                  <span className="font-semibold text-amber-600 dark:text-amber-400">Demo Mode (Fallback)</span>
+                  <span className="font-semibold text-amber-600 dark:text-amber-400">
+                    {backendHealth?.services?.reddit === 'connected' ? 'Connected' : 'Demo Mode (Fallback)'}
+                  </span>
                 </div>
                 <div className="flex justify-between py-1 border-b border-border/50">
                   <span>YouTube Data API:</span>
-                  <span className="font-semibold text-amber-600 dark:text-amber-400">Demo Mode (Fallback)</span>
+                  <span className="font-semibold text-amber-600 dark:text-amber-400">
+                    {backendHealth?.services?.youtube === 'connected' ? 'Connected' : 'Demo Mode (Fallback)'}
+                  </span>
                 </div>
                 <div className="flex justify-between py-1 border-b border-border/50">
                   <span>X (Twitter) API:</span>
-                  <span className="font-semibold text-amber-600 dark:text-amber-400">Demo Mode (Fallback)</span>
+                  <span className="font-semibold text-amber-600 dark:text-amber-400">
+                    {backendHealth?.services?.x === 'connected' ? 'Connected' : 'Demo Mode (Fallback)'}
+                  </span>
                 </div>
                 <div className="flex justify-between py-1 border-b border-border/50">
                   <span>AI Engine:</span>
-                  <span className="font-semibold text-emerald-600 dark:text-emerald-400">Zero-Hallucination Fallback</span>
+                  <span className="font-semibold text-emerald-600 dark:text-emerald-400">
+                    {backendHealth?.services?.ai === 'connected' ? 'Connected' : 'Zero-Hallucination Fallback'}
+                  </span>
                 </div>
               </div>
             </Card>

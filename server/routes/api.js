@@ -58,10 +58,36 @@ function sanitizeString(str, maxLength = 500) {
   return str.trim().slice(0, maxLength);
 }
 
-// User Context Middleware: Extracts user from token / header / body / query
+// User Context Middleware:
+// - In production OR when Authorization header is present, identity comes strictly from validated session token (req.user.id).
+// - Invalid/expired Authorization headers are immediately rejected with 401 and never fall back to x-user-id.
+// - In non-production dev/test mode without Authorization header, x-user-id / userId is allowed for automated test suites.
 function extractUser(req, res, next) {
-  req.userId = req.user?.id || req.headers['x-user-id'] || req.body?.userId || req.query?.userId || null;
+  if (req.authError) {
+    return res.status(401).json({ success: false, error: req.authError });
+  }
+  const isProd = process.env.NODE_ENV === 'production';
+  const hasAuthHeader = Boolean(req.headers['authorization']);
+  if (isProd || hasAuthHeader) {
+    req.userId = req.user?.id || null;
+  } else {
+    req.userId = req.user?.id || req.headers['x-user-id'] || req.body?.userId || req.query?.userId || null;
+  }
   next();
+}
+
+function resolveUserId(req, fallback = null) {
+  if (process.env.NODE_ENV === 'production' || req.headers['authorization']) {
+    return req.user?.id || null;
+  }
+  return req.userId || req.headers['x-user-id'] || req.body?.userId || req.query?.userId || fallback;
+}
+
+function resolvePhone(req) {
+  if (process.env.NODE_ENV === 'production' || req.headers['authorization']) {
+    return req.user?.phone || null;
+  }
+  return req.user?.phone || req.headers['x-phone'] || req.body?.phone || req.query?.phone || null;
 }
 
 router.use(extractUser);
@@ -204,7 +230,7 @@ async function processRawPostsToJobs(posts, source, userProfile, ownerId) {
 // 1. GET /api/sources - List user's sources (scoped by user ID) + built-in sources
 router.get('/sources', (req, res) => {
   ensureBuiltinSourcesSeeded();
-  const effectiveUserId = req.userId || req.headers['x-user-id'] || req.query.userId || null;
+  const effectiveUserId = resolveUserId(req, null);
   const activePlan = getUserPlan(effectiveUserId);
   const limit = getCustomSourceLimit(activePlan);
 
@@ -233,9 +259,10 @@ router.get('/sources', (req, res) => {
 });
 
 // 2. POST /api/sources - Add custom source with plan-based gating & input validation
-router.post('/sources', (req, res) => {
+router.post('/sources', async (req, res) => {
+  try {
   ensureBuiltinSourcesSeeded();
-  const effectiveUserId = req.userId || req.headers['x-user-id'] || req.body?.userId;
+  const effectiveUserId = resolveUserId(req, null);
   if (!effectiveUserId) {
     return res.status(401).json({ success: false, error: 'Authentication required to add custom source.' });
   }
@@ -339,7 +366,7 @@ router.post('/sources', (req, res) => {
     lastFetchedAt: null,
   };
 
-  const saved = db.sources.insert(newSource);
+  const saved = await db.sources.insertAsync(newSource);
   return res.status(201).json({
     success: true,
     source: saved,
@@ -348,12 +375,20 @@ router.post('/sources', (req, res) => {
     current: currentCount + 1,
     message: 'Custom source added successfully.',
   });
+  } catch (err) {
+    console.error('[POST /api/sources Error]:', err.message);
+    return res.status(500).json({ success: false, error: 'Failed to persist custom source to database.' });
+  }
 });
 
 // 2b. DELETE /api/sources/:id - Delete a custom source (frees 1 slot; cannot delete built-in or another user's source)
-router.delete('/sources/:id', (req, res) => {
+router.delete('/sources/:id', async (req, res) => {
+  try {
   ensureBuiltinSourcesSeeded();
-  const effectiveUserId = req.userId || req.headers['x-user-id'] || req.query.userId || req.body?.userId;
+  const effectiveUserId = resolveUserId(req, null);
+  if (process.env.NODE_ENV === 'production' && !effectiveUserId) {
+    return res.status(401).json({ success: false, error: 'Authentication required.' });
+  }
   const { id } = req.params;
   const cleanId = sanitizeString(id, 80);
 
@@ -382,7 +417,7 @@ router.delete('/sources/:id', (req, res) => {
     });
   }
 
-  db.sources.delete(cleanId);
+  await db.sources.deleteAsync(cleanId);
 
   const activePlan = getUserPlan(effectiveUserId);
   const remainingCustomSources = effectiveUserId
@@ -401,13 +436,21 @@ router.delete('/sources/:id', (req, res) => {
     current: remainingCustomSources,
     limit: getCustomSourceLimit(activePlan),
   });
+  } catch (err) {
+    console.error('[DELETE /api/sources Error]:', err.message);
+    return res.status(500).json({ success: false, error: 'Failed to delete source from database.' });
+  }
 });
 
 // 2c. PUT / PATCH /api/sources/:id - Update or toggle source (built-in sources cannot be modified)
-router.all(['/sources/:id/update', '/sources/:id'], (req, res, next) => {
+router.all(['/sources/:id/update', '/sources/:id'], async (req, res, next) => {
   if (req.method !== 'PUT' && req.method !== 'PATCH') return next();
+  try {
   ensureBuiltinSourcesSeeded();
-  const effectiveUserId = req.userId || req.headers['x-user-id'] || req.body?.userId;
+  const effectiveUserId = resolveUserId(req, null);
+  if (process.env.NODE_ENV === 'production' && !effectiveUserId) {
+    return res.status(401).json({ success: false, error: 'Authentication required.' });
+  }
   const { id } = req.params;
   const cleanId = sanitizeString(id, 80);
 
@@ -438,8 +481,12 @@ router.all(['/sources/:id/update', '/sources/:id'], (req, res, next) => {
   if (req.body.url && isSafeUrl(req.body.url)) updates.url = req.body.url;
   updates.updatedAt = new Date().toISOString();
 
-  const updated = db.sources.update(cleanId, updates);
+  const updated = await db.sources.updateAsync(cleanId, updates);
   return res.json({ success: true, source: updated });
+  } catch (err) {
+    console.error('[UPDATE /api/sources Error]:', err.message);
+    return res.status(500).json({ success: false, error: 'Failed to update source in database.' });
+  }
 });
 
 // 3. POST /api/sources/:id/sync - Sync source with Real API or fallback
@@ -452,7 +499,8 @@ router.post('/sources/:id/sync', async (req, res) => {
   }
 
   // IDOR Protection: Verify source ownership if user-scoped
-  if (source.userId && source.userId !== req.userId) {
+  const ownerId = source.userId || source.ownerUserId;
+  if (ownerId && ownerId !== req.userId) {
     return res.status(403).json({ success: false, error: 'Access denied. You do not own this source.' });
   }
 
@@ -498,10 +546,107 @@ router.post('/sources/:id/sync', async (req, res) => {
 
 // 4. GET /api/jobs - List feed jobs (scoped to user custom sources + built-in sources)
 router.get('/jobs', (req, res) => {
-  const effectiveUserId = req.userId || req.headers['x-user-id'] || req.query.userId;
+  const effectiveUserId = resolveUserId(req, null);
   // Opportunities can appear from built-in sources (!j.userId or j.isBuiltin) or user's custom sources (j.userId === effectiveUserId)
   const jobs = db.jobs.findAll((j) => !j.userId || (effectiveUserId && j.userId === effectiveUserId));
   res.json({ success: true, jobs });
+});
+
+// 4b. POST /api/jobs - Persist a manually imported or discovered job for the user
+router.post('/jobs', async (req, res) => {
+  try {
+  const effectiveUserId = resolveUserId(req, null);
+  if (!effectiveUserId) {
+    return res.status(401).json({ success: false, error: 'Authentication required to import jobs.' });
+  }
+
+  const job = req.body;
+  if (!job || !job.title || !job.description) {
+    return res.status(400).json({ success: false, error: 'Job title and description are required.' });
+  }
+
+  const safeUrl = job.sourceUrl || job.postUrl || '';
+  if (safeUrl && !isSafeUrl(safeUrl)) {
+    return res.status(400).json({ success: false, error: 'Unsafe or invalid job URL provided.' });
+  }
+
+  const nowIso = new Date().toISOString();
+  const newJob = {
+    ...job,
+    id: sanitizeString(job.id || `job-manual-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`, 80),
+    userId: effectiveUserId,
+    platform: sanitizeString(job.platform || 'manual_import', 32),
+    title: sanitizeString(job.title, 200),
+    company: sanitizeString(job.company || 'Direct Client', 100),
+    client: sanitizeString(job.client || job.company || 'Direct Client', 100),
+    description: sanitizeString(job.description, 5000),
+    sourceUrl: safeUrl,
+    postUrl: safeUrl,
+    status: sanitizeString(job.status || 'new', 16),
+    isDemo: Boolean(job.isDemo),
+    createdAt: job.createdAt || nowIso,
+    fetchedAt: job.fetchedAt || nowIso,
+    updatedAt: nowIso,
+  };
+
+  const saved = await db.jobs.insertAsync(newJob);
+  return res.status(201).json({ success: true, job: saved });
+  } catch (err) {
+    console.error('[POST /api/jobs Error]:', err.message);
+    return res.status(500).json({ success: false, error: 'Failed to save job to database.' });
+  }
+});
+
+// 4c. GET /api/jobs/states - Get user-scoped swipe/feed job states (skipped, saved, applied, draft)
+router.get('/jobs/states', (req, res) => {
+  if (!req.userId) {
+    return res.json({ success: true, jobStates: {} });
+  }
+  const pref = db.preferences.findOne((p) => p.userId === req.userId);
+  const jobStates = (pref && typeof pref.jobStates === 'object' && pref.jobStates) || (pref?.data && typeof pref.data.jobStates === 'object' && pref.data.jobStates) || {};
+  return res.json({ success: true, jobStates });
+});
+
+// 4d. POST /api/jobs/:id/state - Persist per-user swipe/feed state (skipped, saved, applied, feed)
+router.post('/jobs/:id/state', async (req, res) => {
+  try {
+  if (!req.userId) {
+    return res.status(401).json({ success: false, error: 'Authentication required to update job state.' });
+  }
+  const cleanJobId = sanitizeString(req.params.id, 120);
+  const rawState = String(req.body?.state || '').trim().toLowerCase();
+  const allowedStates = ['feed', 'discovered', 'skipped', 'saved', 'applied', 'draft', 'viewed'];
+  if (!cleanJobId || !allowedStates.includes(rawState)) {
+    return res.status(400).json({ success: false, error: 'Valid jobId and state are required.' });
+  }
+
+  const existingPref = db.preferences.findOne((p) => p.userId === req.userId) || {
+    id: `pref-${req.userId}`,
+    userId: req.userId,
+    autoDeleteApplicationsAfter7Days: false,
+  };
+  const currentStates = {
+    ...((typeof existingPref.jobStates === 'object' && existingPref.jobStates) || {}),
+  };
+
+  if (rawState === 'feed' || rawState === 'discovered') {
+    delete currentStates[cleanJobId];
+  } else {
+    currentStates[cleanJobId] = rawState;
+  }
+
+  const updated = {
+    ...existingPref,
+    userId: req.userId,
+    jobStates: currentStates,
+    updatedAt: new Date().toISOString(),
+  };
+  await db.preferences.insertAsync(updated);
+  return res.json({ success: true, jobId: cleanJobId, state: rawState, jobStates: currentStates });
+  } catch (err) {
+    console.error('[POST /api/jobs/:id/state Error]:', err.message);
+    return res.status(500).json({ success: false, error: 'Failed to save job state to database.' });
+  }
 });
 
 const PROTECTED_APP_STATUSES = ['interview', 'shortlisted', 'negotiation', 'hired'];
@@ -536,6 +681,9 @@ export function performServerAutoDelete(userId) {
 
 // 5. GET /api/applications - List user applications (IDOR Protected & auto-delete cleanup)
 router.get('/applications', (req, res) => {
+  if (process.env.NODE_ENV === 'production' && !req.userId) {
+    return res.status(401).json({ success: false, error: 'Authentication required.' });
+  }
   if (req.userId) {
     performServerAutoDelete(req.userId);
   }
@@ -547,18 +695,25 @@ router.get('/applications', (req, res) => {
 
 // 5b. POST /api/applications/cleanup - Trigger auto-delete sweep
 router.post('/applications/cleanup', (req, res) => {
+  if (process.env.NODE_ENV === 'production' && !req.userId) {
+    return res.status(401).json({ success: false, error: 'Authentication required.' });
+  }
   const deletedCount = performServerAutoDelete(req.userId);
   res.json({ success: true, deletedCount });
 });
 
 // 6. POST /api/applications - Save user application
-router.post('/applications', (req, res) => {
+router.post('/applications', async (req, res) => {
+  try {
+  const effectiveUserId = resolveUserId(req, 'user-default');
+  if (process.env.NODE_ENV === 'production' && !effectiveUserId) {
+    return res.status(401).json({ success: false, error: 'Authentication required.' });
+  }
+
   const app = req.body;
   if (!app || !app.id || !app.jobId) {
     return res.status(400).json({ success: false, error: 'Valid application and jobId are required.' });
   }
-
-  const effectiveUserId = req.userId || app.userId || 'user-default';
 
   // Quota enforcement and duplicate prevention on application submission
   if (app.status === 'applied') {
@@ -567,18 +722,18 @@ router.post('/applications', (req, res) => {
       return res.status(409).json({ success: false, code: 'DUPLICATE', error: 'You have already applied to this opportunity.' });
     }
 
-    const phone = req.user?.phone || req.headers['x-phone'];
+    const phone = resolvePhone(req);
     let sub = db.subscriptions.findOne((s) => s.userId === effectiveUserId || (phone && s.phone === phone));
     const clientPlan = req.body.plan || req.body.subscription?.plan;
-    if (clientPlan && isProPlan(clientPlan)) {
+    if (process.env.NODE_ENV !== 'production' && clientPlan && isProPlan(clientPlan)) {
       if (!sub) {
         sub = { id: `sub-${effectiveUserId}`, userId: effectiveUserId, phone, plan: 'pro', status: 'active', createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() };
-        db.subscriptions.insert(sub);
+        await db.subscriptions.insertAsync(sub);
       } else if (!isProPlan(sub.plan)) {
-        sub = db.subscriptions.update(sub.id, { plan: 'pro', updatedAt: new Date().toISOString() });
+        sub = await db.subscriptions.updateAsync(sub.id, { plan: 'pro', updatedAt: new Date().toISOString() });
       }
     }
-    const activePlan = sub ? normalizePlan(sub.plan) : (clientPlan ? normalizePlan(clientPlan) : 'free');
+    const activePlan = sub ? normalizePlan(sub.plan) : (process.env.NODE_ENV !== 'production' && clientPlan ? normalizePlan(clientPlan) : 'free');
     const clockSkew = Number(req.headers['x-test-clock-skew'] || 0);
 
     const balances = getAvailableApplications(effectiveUserId, activePlan, { clockSkew });
@@ -595,18 +750,27 @@ router.post('/applications', (req, res) => {
     consumeApplicationCredit(effectiveUserId, activePlan, { clockSkew });
   }
 
+  const nowIso = new Date().toISOString();
   const sanitized = {
     ...app,
     id: sanitizeString(app.id, 80),
-    title: sanitizeString(app.title, 200),
-    company: sanitizeString(app.company, 100),
-    message: sanitizeString(app.message, 4000),
+    title: sanitizeString(app.title || 'Opportunity', 200),
+    company: sanitizeString(app.company || 'Hiring Client', 100),
+    message: sanitizeString(app.message || '', 4000),
     userId: effectiveUserId,
-    updatedAt: new Date().toISOString(),
+    createdAt: app.createdAt || nowIso,
+    appliedAt: app.status === 'applied' ? (app.appliedAt || nowIso) : (app.appliedAt || null),
+    sentAt: app.status === 'applied' ? (app.sentAt || app.appliedAt || nowIso) : (app.sentAt || null),
+    updatedAt: nowIso,
   };
 
-  db.applications.insert(sanitized);
+  await db.applications.insertAsync(sanitized);
+  await db.commitWrites();
   res.json({ success: true, application: sanitized });
+  } catch (err) {
+    console.error('[POST /api/applications Error]:', err.message);
+    return res.status(500).json({ success: false, error: 'Failed to persist application to database.' });
+  }
 });
 
 /**
@@ -682,7 +846,8 @@ export const ALLOWED_STATUS_TRANSITIONS = {
 };
 
 // 6a. DELETE /api/applications/:id - Delete application or unsave job (IDOR Protected & Authenticated)
-router.delete('/applications/:id', requireVerifiedUser, (req, res) => {
+router.delete('/applications/:id', requireVerifiedUser, async (req, res) => {
+  try {
   const { id } = req.params;
   const cleanId = sanitizeString(id, 80);
   if (!cleanId) {
@@ -700,12 +865,17 @@ router.delete('/applications/:id', requireVerifiedUser, (req, res) => {
     return res.status(403).json({ success: false, error: 'Access denied. You do not own this application.' });
   }
 
-  db.applications.delete(cleanId);
+  await db.applications.deleteAsync(cleanId);
   return res.json({ success: true, message: 'Application deleted successfully.', deletedId: cleanId });
+  } catch (err) {
+    console.error('[DELETE /api/applications/:id Error]:', err.message);
+    return res.status(500).json({ success: false, error: 'Failed to delete application from database.' });
+  }
 });
 
 // 6b. PATCH /api/applications/:id - Update application status or notes (IDOR Protected & Authenticated)
-router.patch('/applications/:id', requireVerifiedUser, (req, res) => {
+router.patch('/applications/:id', requireVerifiedUser, async (req, res) => {
+  try {
   const { id } = req.params;
   const cleanId = sanitizeString(id, 80);
   if (!cleanId) {
@@ -791,13 +961,28 @@ router.patch('/applications/:id', requireVerifiedUser, (req, res) => {
 
   updates.updatedAt = new Date().toISOString();
 
-  const updated = db.applications.update(cleanId, updates);
+  const updated = await db.applications.updateAsync(cleanId, updates);
   return res.json({ success: true, application: updated });
+  } catch (err) {
+    console.error('[PATCH /api/applications/:id Error]:', err.message);
+    return res.status(500).json({ success: false, error: 'Failed to update application in database.' });
+  }
 });
 
 // 6c. GET & POST /api/preferences
 
 router.get('/preferences', (req, res) => {
+  if (process.env.NODE_ENV === 'production' && !req.userId) {
+    return res.status(401).json({ success: false, error: 'Authentication required.' });
+  }
+  if (!req.userId) {
+    return res.json({
+      success: true,
+      preferences: {
+        autoDeleteApplicationsAfter7Days: false,
+      },
+    });
+  }
   const preferences = db.preferences.findOne((p) => p.userId === req.userId) || {
     userId: req.userId,
     autoDeleteApplicationsAfter7Days: false,
@@ -805,7 +990,11 @@ router.get('/preferences', (req, res) => {
   res.json({ success: true, preferences });
 });
 
-router.post('/preferences', (req, res) => {
+router.post('/preferences', async (req, res) => {
+  try {
+  if (!req.userId) {
+    return res.status(401).json({ success: false, error: 'Authentication required to save preferences.' });
+  }
   const incoming = req.body || {};
   const existing = db.preferences.findOne((p) => p.userId === req.userId) || {
     id: `pref-${req.userId}`,
@@ -814,22 +1003,202 @@ router.post('/preferences', (req, res) => {
   const updated = {
     ...existing,
     ...incoming,
+    id: existing.id || `pref-${req.userId}`,
     userId: req.userId,
     updatedAt: new Date().toISOString(),
   };
-  db.preferences.insert(updated);
+  await db.preferences.insertAsync(updated);
 
   if (updated.autoDeleteApplicationsAfter7Days) {
     performServerAutoDelete(req.userId);
+    await db.commitWrites();
   }
 
   res.json({ success: true, preferences: updated });
+  } catch (err) {
+    console.error('[POST /api/preferences Error]:', err.message);
+    return res.status(500).json({ success: false, error: 'Failed to persist preferences to database.' });
+  }
 });
 
-// 7. GET /api/leads - List user leads (IDOR Protected)
+// 7. GET/POST/PATCH/DELETE /api/leads - User Leads Management (IDOR Protected)
 router.get('/leads', (req, res) => {
+  if (!req.userId) {
+    return res.json({ success: true, leads: [] });
+  }
   const leads = db.leads.findAll((l) => !l.userId || l.userId === req.userId);
   res.json({ success: true, leads });
+});
+
+router.post('/leads', async (req, res) => {
+  try {
+  if (!req.userId) {
+    return res.status(401).json({ success: false, error: 'Authentication required to create a lead.' });
+  }
+  const payload = req.body || {};
+  if (!payload.title && !payload.company && !payload.id) {
+    return res.status(400).json({ success: false, error: 'Valid lead payload is required.' });
+  }
+  const nowIso = new Date().toISOString();
+  const lead = {
+    ...payload,
+    id: sanitizeString(payload.id || `lead-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`, 80),
+    userId: req.userId,
+    title: sanitizeString(payload.title || 'Opportunity Lead', 200),
+    company: sanitizeString(payload.company || '', 120),
+    platform: sanitizeString(payload.platform || 'manual', 32),
+    status: sanitizeString(payload.status || 'new', 32),
+    createdAt: payload.createdAt || nowIso,
+    updatedAt: nowIso,
+  };
+  const saved = await db.leads.insertAsync(lead);
+  return res.status(201).json({ success: true, lead: saved });
+  } catch (err) {
+    console.error('[POST /api/leads Error]:', err.message);
+    return res.status(500).json({ success: false, error: 'Failed to save lead to database.' });
+  }
+});
+
+router.patch('/leads/:id', async (req, res) => {
+  try {
+  if (!req.userId) {
+    return res.status(401).json({ success: false, error: 'Authentication required.' });
+  }
+  const cleanId = sanitizeString(req.params.id, 80);
+  const existing = db.leads.findById(cleanId);
+  if (!existing) {
+    return res.status(404).json({ success: false, error: 'Lead not found.' });
+  }
+  if (existing.userId && existing.userId !== req.userId) {
+    return res.status(403).json({ success: false, error: 'Access denied.' });
+  }
+  const updates = { ...(req.body || {}), updatedAt: new Date().toISOString() };
+  delete updates.id;
+  delete updates.userId;
+  const updated = await db.leads.updateAsync(cleanId, updates);
+  return res.json({ success: true, lead: updated });
+  } catch (err) {
+    console.error('[PATCH /api/leads/:id Error]:', err.message);
+    return res.status(500).json({ success: false, error: 'Failed to update lead in database.' });
+  }
+});
+
+router.delete('/leads/:id', async (req, res) => {
+  try {
+  if (!req.userId) {
+    return res.status(401).json({ success: false, error: 'Authentication required.' });
+  }
+  const cleanId = sanitizeString(req.params.id, 80);
+  const existing = db.leads.findById(cleanId);
+  if (!existing) {
+    return res.status(404).json({ success: false, error: 'Lead not found.' });
+  }
+  if (existing.userId && existing.userId !== req.userId) {
+    return res.status(403).json({ success: false, error: 'Access denied.' });
+  }
+  await db.leads.deleteAsync(cleanId);
+  return res.json({ success: true, deletedId: cleanId });
+  } catch (err) {
+    console.error('[DELETE /api/leads/:id Error]:', err.message);
+    return res.status(500).json({ success: false, error: 'Failed to delete lead from database.' });
+  }
+});
+
+// 7b. GET & POST /api/activities - User Activity History
+router.get('/activities', (req, res) => {
+  if (!req.userId) {
+    return res.json({ success: true, activities: [] });
+  }
+  const activities = db.activities
+    .findAll((a) => a.userId === req.userId)
+    .sort((a, b) => new Date(b.timestamp || b.createdAt || 0).getTime() - new Date(a.timestamp || a.createdAt || 0).getTime())
+    .slice(0, 150);
+  return res.json({ success: true, activities });
+});
+
+router.post('/activities', async (req, res) => {
+  try {
+  if (!req.userId) {
+    return res.status(401).json({ success: false, error: 'Authentication required.' });
+  }
+  const payload = req.body || {};
+  const nowIso = new Date().toISOString();
+  const activity = {
+    id: sanitizeString(payload.id || `act-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`, 80),
+    userId: req.userId,
+    type: sanitizeString(payload.type || 'user_activity', 64),
+    actor: sanitizeString(payload.actor || 'User', 64),
+    action: sanitizeString(payload.action || 'Activity', 200),
+    detail: sanitizeString(payload.detail || '', 500),
+    message: sanitizeString(payload.message || payload.detail || payload.action || 'Activity logged', 500),
+    status: sanitizeString(payload.status || 'info', 16),
+    timestamp: payload.timestamp || nowIso,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+  const saved = await db.activities.insertAsync(activity);
+  return res.status(201).json({ success: true, activity: saved });
+  } catch (err) {
+    console.error('[POST /api/activities Error]:', err.message);
+    return res.status(500).json({ success: false, error: 'Failed to record activity in database.' });
+  }
+});
+
+// 7c. GET /api/dashboard/stats - User-scoped Dashboard Statistics
+router.get('/dashboard/stats', (req, res) => {
+  if (!req.userId) {
+    return res.json({
+      success: true,
+      stats: {
+        totalApplications: 0,
+        appliedCount: 0,
+        savedCount: 0,
+        draftsCount: 0,
+        interviewsCount: 0,
+        respondedCount: 0,
+        responseRate: 0,
+        customSourcesCount: 0,
+        leadsCount: 0,
+        plan: 'free',
+      },
+    });
+  }
+
+  const userApps = db.applications.findAll((a) => a.userId === req.userId);
+  const appliedOnly = userApps.filter((a) => a.status !== 'draft' && a.status !== 'saved');
+  const savedCount = userApps.filter((a) => a.status === 'saved').length;
+  const draftsCount = userApps.filter((a) => a.status === 'draft').length;
+  const positiveStatuses = ['replied', 'interview', 'shortlisted', 'hired', 'accepted'];
+  const respondedCount = appliedOnly.filter((a) => positiveStatuses.includes((a.status || '').toLowerCase())).length;
+  const interviewsCount = appliedOnly.filter((a) => ['interview', 'shortlisted', 'hired'].includes((a.status || '').toLowerCase())).length;
+  const responseRate = appliedOnly.length > 0 ? Math.round((respondedCount / appliedOnly.length) * 100) : 0;
+
+  const customSourcesCount = db.sources.count(
+    (s) => (s.userId === req.userId || s.ownerUserId === req.userId) && s.type !== 'builtin' && !s.isDemo
+  );
+  const leadsCount = db.leads.count((l) => l.userId === req.userId);
+  const plan = getUserPlan(req.userId);
+  const quota = getAvailableApplications(req.userId, plan);
+  const reward = getUserRewardRecord(req.userId);
+
+  return res.json({
+    success: true,
+    stats: {
+      totalApplications: userApps.length,
+      appliedCount: appliedOnly.length,
+      savedCount,
+      draftsCount,
+      interviewsCount,
+      respondedCount,
+      responseRate,
+      customSourcesCount,
+      leadsCount,
+      plan,
+      quota,
+      rewardCredits: getUserBonusTokens(req.userId),
+      streakCount: reward?.streakCount || 0,
+    },
+  });
 });
 
 // 7.5 GET /api/profile/check-username - Check username availability
@@ -853,7 +1222,7 @@ router.get('/profile/check-username', (req, res) => {
   }
 
   const normalized = normalizeUsername(clean);
-  const effectiveUserId = req.userId || req.headers['x-user-id'] || req.user?.id || null;
+  const effectiveUserId = resolveUserId(req, null);
 
   const allUsers = db.users.findAll();
   const allProfiles = db.profiles.findAll();
@@ -915,12 +1284,22 @@ router.get('/profile/check-username', (req, res) => {
 
 // 8. GET /api/profile - Get user profile
 router.get('/profile', (req, res) => {
-  const profile = db.profiles.findOne((p) => p.userId === req.userId) || null;
+  if (process.env.NODE_ENV === 'production' && !req.userId) {
+    return res.status(401).json({ success: false, error: 'Authentication required.' });
+  }
+  if (!req.userId) {
+    return res.json({ success: true, profile: null });
+  }
+  const profile =
+    db.profiles.findOne(
+      (p) => p.userId === req.userId || p.id === req.userId || p.id === `prof-${req.userId}`
+    ) || null;
   res.json({ success: true, profile });
 });
 
 // 9. POST /api/profile - Save user profile
-router.post('/profile', (req, res) => {
+router.post('/profile', async (req, res) => {
+  try {
   const profile = req.body;
   if (!profile) return res.status(400).json({ success: false, error: 'Profile data required.' });
 
@@ -929,7 +1308,10 @@ router.post('/profile', (req, res) => {
     return res.status(400).json({ success: false, error: 'Invalid or unsafe portfolio URL.' });
   }
 
-  const effectiveUserId = req.userId || profile.userId || req.user?.id || null;
+  const effectiveUserId = resolveUserId(req, null);
+  if (!effectiveUserId) {
+    return res.status(401).json({ success: false, error: 'Authentication required to save profile.' });
+  }
 
   let existingProfile = effectiveUserId
     ? db.profiles.findOne((p) => p.userId === effectiveUserId || p.id === `prof-${effectiveUserId}` || p.id === effectiveUserId)
@@ -1032,13 +1414,13 @@ router.post('/profile', (req, res) => {
     updatedAt: new Date().toISOString(),
   };
 
-  const saved = db.profiles.insert(profileToSave);
+  const saved = await db.profiles.insertAsync(profileToSave);
 
   // Also update candidate record in db.users with name, email, and username if present
   if (effectiveUserId) {
     const user = db.users.findById(effectiveUserId) || db.users.findOne((u) => u.phone === effectiveUserId);
     if (user) {
-      db.users.update(user.id, {
+      await db.users.updateAsync(user.id, {
         ...(displayName && user.name !== displayName ? { name: displayName } : {}),
         email: cleanEmail,
         ...(cleanUsername ? { username: cleanUsername } : {}),
@@ -1048,12 +1430,18 @@ router.post('/profile', (req, res) => {
   }
 
   res.json({ success: true, profile: saved });
+  } catch (err) {
+    console.error('[POST /api/profile Error]:', err.message);
+    return res.status(500).json({ success: false, error: 'Failed to save profile to database.' });
+  }
 });
 
 // 10. GET /api/subscription - Get canonical user subscription
 router.get('/subscription', (req, res) => {
-  const userId = req.query.userId || req.headers['x-user-id'] || req.userId || 'user-default';
-  const phone = req.query.phone || req.headers['x-phone'] || req.user?.phone;
+  const userId = resolveUserId(req, 'user-default') || 'user-default';
+  const phone = (process.env.NODE_ENV === 'production' || req.headers['authorization'])
+    ? req.user?.phone
+    : (req.query.phone || req.headers['x-phone'] || req.user?.phone);
   let sub = db.subscriptions.findOne((s) => s.userId === userId || (phone && s.phone === phone) || (req.user?.phone && s.phone === req.user.phone));
 
   if (!sub && userId === 'user-default') {
@@ -1120,21 +1508,28 @@ router.get('/subscription', (req, res) => {
 });
 
 // 11. POST /api/subscription - Persist / Update Subscription Tier
-router.post('/subscription', (req, res) => {
-  const userId = req.body.userId || req.headers['x-user-id'] || req.userId || 'user-default';
-  const phone = req.body.phone || req.headers['x-phone'] || req.user?.phone || req.body.subscription?.phone;
+router.post('/subscription', async (req, res) => {
+  try {
+  const userId = resolveUserId(req, 'user-default');
+  if (process.env.NODE_ENV === 'production' && !userId) {
+    return res.status(401).json({ success: false, error: 'Authentication required.' });
+  }
+  const effectiveUid = userId || 'user-default';
+  const phone = (process.env.NODE_ENV === 'production' || req.headers['authorization'])
+    ? req.user?.phone
+    : (req.body.phone || req.headers['x-phone'] || req.user?.phone || req.body.subscription?.phone);
   const rawPlan = req.body.plan || req.body.subscription?.plan || req.body.planId || 'free';
   const cleanPlan = normalizePlan(rawPlan);
   const canonicalPlan = toCanonicalPlan(cleanPlan);
   const now = new Date().toISOString();
   const thirtyDaysLater = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
 
-  let sub = db.subscriptions.findOne((s) => s.userId === userId || (phone && s.phone === phone) || (req.user?.phone && s.phone === req.user.phone));
+  let sub = db.subscriptions.findOne((s) => s.userId === effectiveUid || (phone && s.phone === phone) || (req.user?.phone && s.phone === req.user.phone));
 
   // Handle cancel downgrade
   if (req.body.cancelDowngrade || req.body.subscription?.cancelDowngrade) {
     if (sub) {
-      sub = db.subscriptions.update(sub.id, {
+      sub = await db.subscriptions.updateAsync(sub.id, {
         ...sub,
         cancelAtPeriodEnd: false,
         scheduledPlan: null,
@@ -1159,7 +1554,7 @@ router.post('/subscription', (req, res) => {
 
   if (isScheduledDowngrade && sub && normalizePlan(sub.plan) !== 'free') {
     const periodEnd = req.body.currentPeriodEnd || req.body.endDate || sub.currentPeriodEnd || sub.endDate || thirtyDaysLater;
-    sub = db.subscriptions.update(sub.id, {
+    sub = await db.subscriptions.updateAsync(sub.id, {
       ...sub,
       cancelAtPeriodEnd: true,
       scheduledPlan: req.body.scheduledPlan ? normalizePlan(req.body.scheduledPlan) : 'free',
@@ -1178,7 +1573,7 @@ router.post('/subscription', (req, res) => {
   }
 
   if (sub) {
-    sub = db.subscriptions.update(sub.id, {
+    sub = await db.subscriptions.updateAsync(sub.id, {
       ...sub,
       plan: cleanPlan,
       phone: phone || sub.phone || null,
@@ -1193,8 +1588,8 @@ router.post('/subscription', (req, res) => {
     });
   } else {
     sub = {
-      id: `sub-${userId}`,
-      userId,
+      id: `sub-${effectiveUid}`,
+      userId: effectiveUid,
       phone: phone || req.user?.phone || null,
       plan: cleanPlan,
       status: req.body.status || 'active',
@@ -1210,20 +1605,20 @@ router.post('/subscription', (req, res) => {
       createdAt: now,
       updatedAt: now,
     };
-    db.subscriptions.insert(sub);
+    await db.subscriptions.insertAsync(sub);
   }
 
   // Keep db.users record synchronized
-  const userRec = db.users.findOne((u) => u.id === userId || (phone && u.phone === phone));
+  const userRec = db.users.findOne((u) => u.id === effectiveUid || (phone && u.phone === phone));
   if (userRec) {
-    db.users.update(userRec.id, { plan: cleanPlan, updatedAt: now });
+    await db.users.updateAsync(userRec.id, { plan: cleanPlan, updatedAt: now });
   }
 
   // If user is explicitly user-default or sync is requested
-  if (userId === 'user-default' || req.body.syncDefaultUser === true) {
+  if (effectiveUid === 'user-default' || req.body.syncDefaultUser === true) {
     const defSub = db.subscriptions.findOne((s) => s.userId === 'user-default');
     if (defSub && defSub.id !== sub.id) {
-      db.subscriptions.update(defSub.id, { plan: cleanPlan, updatedAt: now });
+      await db.subscriptions.updateAsync(defSub.id, { plan: cleanPlan, updatedAt: now });
     }
   }
 
@@ -1235,35 +1630,54 @@ router.post('/subscription', (req, res) => {
       canonicalPlan,
     },
   });
+  } catch (err) {
+    console.error('[POST /api/subscription Error]:', err.message);
+    return res.status(500).json({ success: false, error: 'Failed to update subscription in database.' });
+  }
 });
 
 // 11b. POST /api/subscription/cancel-downgrade
-router.post('/subscription/cancel-downgrade', (req, res) => {
-  const userId = req.body.userId || req.headers['x-user-id'] || req.userId || 'user-default';
-  const phone = req.body.phone || req.headers['x-phone'] || req.user?.phone;
-  let sub = db.subscriptions.findOne((s) => s.userId === userId || (phone && s.phone === phone));
+router.post('/subscription/cancel-downgrade', async (req, res) => {
+  try {
+  const userId = resolveUserId(req, 'user-default');
+  if (process.env.NODE_ENV === 'production' && !userId) {
+    return res.status(401).json({ success: false, error: 'Authentication required.' });
+  }
+  const effectiveUid = userId || 'user-default';
+  const phone = resolvePhone(req) || (process.env.NODE_ENV !== 'production' ? req.body?.phone : null);
+  let sub = db.subscriptions.findOne((s) => s.userId === effectiveUid || (phone && s.phone === phone));
   if (sub) {
-    sub = db.subscriptions.update(sub.id, {
+    sub = await db.subscriptions.updateAsync(sub.id, {
       ...sub,
       cancelAtPeriodEnd: false,
       scheduledPlan: null,
       updatedAt: new Date().toISOString(),
     });
   }
+  await db.commitWrites();
   res.json({
     success: true,
     subscription: sub ? { ...sub, plan: normalizePlan(sub.plan), canonicalPlan: toCanonicalPlan(sub.plan) } : null,
   });
+  } catch (err) {
+    console.error('[API] POST /subscription/cancel-downgrade failed:', err.message);
+    res.status(500).json({ success: false, error: err.message || 'Database persistence failed.' });
+  }
 });
 
 // 11c. POST /api/subscription/simulate-period-end
-router.post('/subscription/simulate-period-end', (req, res) => {
-  const userId = req.body.userId || req.headers['x-user-id'] || req.userId || 'user-default';
-  const phone = req.body.phone || req.headers['x-phone'] || req.user?.phone;
-  let sub = db.subscriptions.findOne((s) => s.userId === userId || (phone && s.phone === phone));
+router.post('/subscription/simulate-period-end', async (req, res) => {
+  try {
+  const userId = resolveUserId(req, 'user-default');
+  if (process.env.NODE_ENV === 'production' && !userId) {
+    return res.status(401).json({ success: false, error: 'Authentication required.' });
+  }
+  const effectiveUid = userId || 'user-default';
+  const phone = resolvePhone(req) || (process.env.NODE_ENV !== 'production' ? req.body?.phone : null);
+  let sub = db.subscriptions.findOne((s) => s.userId === effectiveUid || (phone && s.phone === phone));
   if (sub && normalizePlan(sub.plan) !== 'free') {
     const targetPlan = sub.scheduledPlan ? normalizePlan(sub.scheduledPlan) : 'free';
-    sub = db.subscriptions.update(sub.id, {
+    sub = await db.subscriptions.updateAsync(sub.id, {
       ...sub,
       plan: targetPlan,
       cancelAtPeriodEnd: false,
@@ -1273,22 +1687,32 @@ router.post('/subscription/simulate-period-end', (req, res) => {
       currentPeriodEnd: null,
       updatedAt: new Date().toISOString(),
     });
-    const userRec = db.users.findOne((u) => u.id === userId || (phone && u.phone === phone));
+    const userRec = db.users.findOne((u) => u.id === effectiveUid || (phone && u.phone === phone));
     if (userRec) {
-      db.users.update(userRec.id, { plan: targetPlan, updatedAt: new Date().toISOString() });
+      await db.users.updateAsync(userRec.id, { plan: targetPlan, updatedAt: new Date().toISOString() });
     }
   }
+  await db.commitWrites();
   res.json({
     success: true,
     subscription: sub ? { ...sub, plan: normalizePlan(sub.plan), canonicalPlan: toCanonicalPlan(sub.plan) } : null,
   });
+  } catch (err) {
+    console.error('[API] POST /subscription/simulate-period-end failed:', err.message);
+    res.status(500).json({ success: false, error: err.message || 'Database persistence failed.' });
+  }
 });
 
 // 11b. POST /api/subscription/demo-checkout - Simulate plan upgrade
-router.post('/subscription/demo-checkout', (req, res) => {
+router.post('/subscription/demo-checkout', async (req, res) => {
+  try {
   const { planId = 'free', currency = 'INR', durationDays = 30 } = req.body;
   const cleanPlan = normalizePlan(planId);
-  const userId = req.body.userId || req.headers['x-user-id'] || req.userId || 'user-default';
+  const userId = resolveUserId(req, 'user-default');
+  if (process.env.NODE_ENV === 'production' && !userId) {
+    return res.status(401).json({ success: false, error: 'Authentication required.' });
+  }
+  const effectiveUid = userId || 'user-default';
 
   const prices = {
     free: { INR: 0, USD: 0 },
@@ -1299,9 +1723,9 @@ router.post('/subscription/demo-checkout', (req, res) => {
   const now = new Date();
   const endDate = cleanPlan === 'free' ? null : new Date(now.getTime() + durationDays * 24 * 60 * 60 * 1000).toISOString();
 
-  let existing = db.subscriptions.findOne((s) => s.userId === userId || (req.user?.phone && s.phone === req.user.phone)) || {
-    id: `sub-${userId}`,
-    userId,
+  let existing = db.subscriptions.findOne((s) => s.userId === effectiveUid || (req.user?.phone && s.phone === req.user.phone)) || {
+    id: `sub-${effectiveUid}`,
+    userId: effectiveUid,
     credits: [],
   };
 
@@ -1317,11 +1741,12 @@ router.post('/subscription/demo-checkout', (req, res) => {
     updatedAt: now.toISOString(),
   };
 
-  db.subscriptions.insert(updated);
-  const userRec = db.users.findOne((u) => u.id === userId || (req.user?.phone && u.phone === req.user.phone));
+  await db.subscriptions.insertAsync(updated);
+  const userRec = db.users.findOne((u) => u.id === effectiveUid || (req.user?.phone && u.phone === req.user.phone));
   if (userRec) {
-    db.users.update(userRec.id, { plan: cleanPlan, updatedAt: now.toISOString() });
+    await db.users.updateAsync(userRec.id, { plan: cleanPlan, updatedAt: now.toISOString() });
   }
+  await db.commitWrites();
   res.json({
     success: true,
     subscription: {
@@ -1330,11 +1755,19 @@ router.post('/subscription/demo-checkout', (req, res) => {
     },
     transactionId: `txn_srv_${Date.now()}`,
   });
+  } catch (err) {
+    console.error('[API] POST /subscription/demo-checkout failed:', err.message);
+    res.status(500).json({ success: false, error: err.message || 'Database persistence failed.' });
+  }
 });
 
 // 12. POST /api/credits/demo-buy - Simulate purchasing credits
-router.post('/credits/demo-buy', (req, res) => {
-  const targetUserId = req.userId || req.user?.id || req.body?.userId;
+router.post('/credits/demo-buy', async (req, res) => {
+  try {
+  const targetUserId = resolveUserId(req, null);
+  if (!targetUserId) {
+    return res.status(401).json({ success: false, error: 'Authentication required.' });
+  }
   const { packageId = 'credits_20', amount = 20, price = 49, currency = 'INR' } = req.body;
   let sub = db.subscriptions.findOne((s) => s.userId === targetUserId) || {
     id: `sub-${targetUserId}`,
@@ -1360,10 +1793,10 @@ router.post('/credits/demo-buy', (req, res) => {
   const existingCredits = Array.isArray(sub.credits) ? sub.credits : [];
   sub.credits = [...existingCredits, newCredit];
   sub.updatedAt = new Date().toISOString();
-  db.subscriptions.insert(sub);
+  await db.subscriptions.insertAsync(sub);
 
   if (db.transactions) {
-    db.transactions.insert({
+    await db.transactions.insertAsync({
       id: newCredit.id,
       userId: targetUserId,
       type: 'credit_topup',
@@ -1376,9 +1809,14 @@ router.post('/credits/demo-buy', (req, res) => {
       createdAt: newCredit.purchasedAt,
     });
   }
+  await db.commitWrites();
 
   const totalCredits = sub.credits.reduce((acc, c) => acc + (typeof c === 'number' ? c : (c?.remaining ?? c?.amount ?? 0)), 0);
   res.json({ success: true, credit: newCredit, totalCredits });
+  } catch (err) {
+    console.error('[API] POST /credits/demo-buy failed:', err.message);
+    res.status(500).json({ success: false, error: err.message || 'Database persistence failed.' });
+  }
 });
 
 // ==========================================
@@ -1913,15 +2351,20 @@ export function claimReferralInternal(user, referralCode) {
 
 // 15. POST /api/outreach/quick-apply - Comprehensive PRO One-Swipe Outreach
 router.post('/outreach/quick-apply', async (req, res) => {
-  const userId = req.body.userId || req.headers['x-user-id'] || req.userId || 'user-default';
-  const phone = req.body.phone || req.headers['x-phone'] || req.user?.phone;
+  try {
+  const resolvedUid = resolveUserId(req, 'user-default');
+  if (process.env.NODE_ENV === 'production' && !resolvedUid) {
+    return res.status(401).json({ success: false, error: 'Authentication required.' });
+  }
+  const userId = resolvedUid || 'user-default';
+  const phone = resolvePhone(req);
 
   // 1. Validate user exists and is PRO (Normalized & Synchronized)
   let sub = db.subscriptions.findOne((s) => s.userId === userId || (phone && s.phone === phone) || (req.user?.phone && s.phone === req.user.phone));
 
-  // Sync client subscription if provided in request
+  // Sync client subscription only in non-production test/dev mode
   const clientPlan = req.body.subscription?.plan || req.body.plan;
-  if (clientPlan) {
+  if (process.env.NODE_ENV !== 'production' && clientPlan) {
     const cleanClientPlan = normalizePlan(clientPlan);
     if (isProPlan(cleanClientPlan)) {
       if (!sub) {
@@ -1934,9 +2377,9 @@ router.post('/outreach/quick-apply', async (req, res) => {
           updatedAt: new Date().toISOString(),
           createdAt: new Date().toISOString(),
         };
-        db.subscriptions.insert(sub);
+        await db.subscriptions.insertAsync(sub);
       } else if (!isProPlan(sub.plan)) {
-        sub = db.subscriptions.update(sub.id, { plan: 'pro', phone: phone || sub.phone, updatedAt: new Date().toISOString() });
+        sub = await db.subscriptions.updateAsync(sub.id, { plan: 'pro', phone: phone || sub.phone, updatedAt: new Date().toISOString() });
       }
     }
   }
@@ -2117,10 +2560,11 @@ router.post('/outreach/quick-apply', async (req, res) => {
         updatedAt: new Date().toISOString(),
         source: 'quick_apply',
       };
-      db.applications.insert(appliedApp);
+      await db.applications.insertAsync(appliedApp);
 
       // Consume application following priority: 1. Subscription quota -> 2. Reward credits -> 3. Purchased credits
       consumeApplicationCredit(userId, activePlan, { clockSkew });
+      await db.commitWrites();
 
       return res.json({
         success: true,
@@ -2158,7 +2602,8 @@ router.post('/outreach/quick-apply', async (req, res) => {
       updatedAt: new Date().toISOString(),
       source: 'quick_apply',
     };
-    db.applications.insert(draftApp);
+    await db.applications.insertAsync(draftApp);
+    await db.commitWrites();
 
     return res.json({
       success: false,
@@ -2197,10 +2642,11 @@ router.post('/outreach/quick-apply', async (req, res) => {
     updatedAt: new Date().toISOString(),
     source: 'quick_apply',
   };
-  db.applications.insert(appliedApp);
+  await db.applications.insertAsync(appliedApp);
 
   // Consume application following priority: 1. Subscription quota -> 2. Reward credits -> 3. Purchased credits
   consumeApplicationCredit(userId, activePlan, { clockSkew });
+  await db.commitWrites();
 
   res.json({
     success: true,
@@ -2214,14 +2660,24 @@ router.post('/outreach/quick-apply', async (req, res) => {
     matchScore: qualification.matchScore,
     applicationId: appliedApp.id,
   });
+  } catch (err) {
+    console.error('[API] POST /outreach/quick-apply failed:', err.message);
+    return res.status(500).json({ success: false, error: err.message || 'Database persistence failed.' });
+  }
 });
 
 // 16. POST /api/outreach/email - Direct Email Send Endpoint
 router.post('/outreach/email', async (req, res) => {
-  const userId = req.userId || req.headers['x-user-id'] || req.body.userId || 'user-default';
+  const resolvedUid = resolveUserId(req, 'user-default');
+  if (process.env.NODE_ENV === 'production' && !resolvedUid) {
+    return res.status(401).json({ success: false, error: 'Authentication required.' });
+  }
+  const userId = resolvedUid || 'user-default';
   let sub = db.subscriptions.findOne((s) => s.userId === userId || (req.user?.phone && s.phone === req.user.phone));
-  if (!sub && userId !== 'user-default') sub = db.subscriptions.findOne((s) => s.userId === 'user-default');
-  const plan = sub?.plan || req.body.subscription?.plan || req.body.plan;
+  if (!sub && userId !== 'user-default' && process.env.NODE_ENV !== 'production') {
+    sub = db.subscriptions.findOne((s) => s.userId === 'user-default');
+  }
+  const plan = sub?.plan || (process.env.NODE_ENV !== 'production' ? (req.body.subscription?.plan || req.body.plan) : 'free');
   if (!isProPlan(plan)) {
     return res.status(403).json({ success: false, code: 'PRO_REQUIRED', error: 'Email outreach is exclusively for PRO members.' });
   }
@@ -2261,10 +2717,16 @@ router.post('/outreach/email', async (req, res) => {
 
 // 17. POST /api/outreach/whatsapp - Direct WhatsApp Send Endpoint
 router.post('/outreach/whatsapp', async (req, res) => {
-  const userId = req.userId || req.headers['x-user-id'] || req.body.userId || 'user-default';
+  const resolvedUid = resolveUserId(req, 'user-default');
+  if (process.env.NODE_ENV === 'production' && !resolvedUid) {
+    return res.status(401).json({ success: false, error: 'Authentication required.' });
+  }
+  const userId = resolvedUid || 'user-default';
   let sub = db.subscriptions.findOne((s) => s.userId === userId || (req.user?.phone && s.phone === req.user.phone));
-  if (!sub && userId !== 'user-default') sub = db.subscriptions.findOne((s) => s.userId === 'user-default');
-  const plan = sub?.plan || req.body.subscription?.plan || req.body.plan;
+  if (!sub && userId !== 'user-default' && process.env.NODE_ENV !== 'production') {
+    sub = db.subscriptions.findOne((s) => s.userId === 'user-default');
+  }
+  const plan = sub?.plan || (process.env.NODE_ENV !== 'production' ? (req.body.subscription?.plan || req.body.plan) : 'free');
   if (!isProPlan(plan)) {
     return res.status(403).json({ success: false, code: 'PRO_REQUIRED', error: 'WhatsApp outreach is exclusively for PRO members.' });
   }
@@ -2299,7 +2761,11 @@ router.post('/outreach/whatsapp', async (req, res) => {
 
 // 17b. GET /api/quota/status - Get rolling 8-hour quota, usage, next refill, and balances
 router.get('/quota/status', (req, res) => {
-  const userId = req.userId || req.headers['x-user-id'] || req.query.userId || 'user-default';
+  const resolvedUid = resolveUserId(req, 'user-default');
+  if (process.env.NODE_ENV === 'production' && !resolvedUid) {
+    return res.status(401).json({ success: false, error: 'Authentication required.' });
+  }
+  const userId = resolvedUid || 'user-default';
   let user = db.users.findById(userId);
   if (!user && req.user?.phone) {
     user = db.users.findOne((u) => u.phone === req.user.phone);
@@ -2308,7 +2774,7 @@ router.get('/quota/status', (req, res) => {
 
   let sub = db.subscriptions.findOne((s) => s.userId === effectiveUserId || (user?.phone && s.phone === user.phone));
   const plan = normalizePlan(sub?.plan || 'free');
-  const clockSkew = Number(req.headers['x-test-clock-skew'] || 0);
+  const clockSkew = process.env.NODE_ENV !== 'production' ? Number(req.headers['x-test-clock-skew'] || 0) : 0;
 
   const balances = getAvailableApplications(effectiveUserId, plan, { clockSkew });
   res.json({
@@ -2319,18 +2785,32 @@ router.get('/quota/status', (req, res) => {
 });
 
 // 17c. POST /api/rewards/streak-check - Process/check Free 3-day consecutive login streak
-router.post('/rewards/streak-check', (req, res) => {
-  const userId = req.userId || req.headers['x-user-id'] || req.body.userId || 'user-default';
+router.post('/rewards/streak-check', async (req, res) => {
+  try {
+  const resolvedUid = resolveUserId(req, 'user-default');
+  if (process.env.NODE_ENV === 'production' && !resolvedUid) {
+    return res.status(401).json({ success: false, error: 'Authentication required.' });
+  }
+  const userId = resolvedUid || 'user-default';
   const timezone = req.headers['x-timezone'] || req.body?.timezone || 'UTC';
-  const clockSkew = Number(req.headers['x-test-clock-skew'] || req.body?.clockSkew || 0);
+  const clockSkew = process.env.NODE_ENV !== 'production' ? Number(req.headers['x-test-clock-skew'] || req.body?.clockSkew || 0) : 0;
 
   const result = processLoginStreak(userId, { timezone, clockSkew });
+  await db.commitWrites();
   res.json(result);
+  } catch (err) {
+    console.error('[API] POST /rewards/streak-check failed:', err.message);
+    res.status(500).json({ success: false, error: err.message || 'Database persistence failed.' });
+  }
 });
 
 // 18. GET /api/rewards/status - Fetch reward balance, daily reward state & available quota
 router.get('/rewards/status', (req, res) => {
-  const userId = req.userId || req.headers['x-user-id'] || req.query.userId || 'user-default';
+  const resolvedUid = resolveUserId(req, 'user-default');
+  if (process.env.NODE_ENV === 'production' && !resolvedUid) {
+    return res.status(401).json({ success: false, error: 'Authentication required.' });
+  }
+  const userId = resolvedUid || 'user-default';
   let user = db.users.findById(userId);
   if (!user && req.user?.phone) {
     user = db.users.findOne((u) => u.phone === req.user.phone);
@@ -2373,8 +2853,13 @@ router.get('/rewards/status', (req, res) => {
 });
 
 // 19. POST /api/rewards/daily-login - Claim exactly +1 application credit once per calendar day
-router.post('/rewards/daily-login', (req, res) => {
-  const userId = req.userId || req.headers['x-user-id'] || req.body.userId || 'user-default';
+router.post('/rewards/daily-login', async (req, res) => {
+  try {
+  const resolvedUid = resolveUserId(req, 'user-default');
+  if (process.env.NODE_ENV === 'production' && !resolvedUid) {
+    return res.status(401).json({ success: false, error: 'Authentication required.' });
+  }
+  const userId = resolvedUid || 'user-default';
   let user = db.users.findById(userId);
   if (!user && req.user?.phone) {
     user = db.users.findOne((u) => u.phone === req.user.phone);
@@ -2400,7 +2885,8 @@ router.post('/rewards/daily-login', (req, res) => {
   reward.lastDailyLoginRewardDate = targetDate;
   reward.dailyLoginRewardsClaimed = (reward.dailyLoginRewardsClaimed || 0) + 1;
   reward.updatedAt = new Date().toISOString();
-  db.rewards.update(reward.id, reward);
+  await db.rewards.updateAsync(reward.id, reward);
+  await db.commitWrites();
 
   res.json({
     success: true,
@@ -2410,11 +2896,20 @@ router.post('/rewards/daily-login', (req, res) => {
     rewardCredits: reward.rewardCredits,
     message: '🎁 Daily Login Reward: +1 application credit added!',
   });
+  } catch (err) {
+    console.error('[API] POST /rewards/daily-login failed:', err.message);
+    res.status(500).json({ success: false, error: err.message || 'Database persistence failed.' });
+  }
 });
 
 // 20. GET /api/referrals/status - Fetch unique referral code, link, count & attribution
-router.get('/referrals/status', (req, res) => {
-  const userId = req.userId || req.headers['x-user-id'] || req.query.userId || 'user-default';
+router.get('/referrals/status', async (req, res) => {
+  try {
+  const resolvedUid = resolveUserId(req, 'user-default');
+  if (process.env.NODE_ENV === 'production' && !resolvedUid) {
+    return res.status(401).json({ success: false, error: 'Authentication required.' });
+  }
+  const userId = resolvedUid || 'user-default';
   let user = db.users.findById(userId);
   if (!user && req.user?.phone) {
     user = db.users.findOne((u) => u.phone === req.user.phone);
@@ -2430,7 +2925,8 @@ router.get('/referrals/status', (req, res) => {
       newCode = generateReferralCode();
     }
     user.referralCode = newCode;
-    db.users.update(user.id, user);
+    await db.users.updateAsync(user.id, user);
+    await db.commitWrites();
   }
 
   const referralCount = db.referrals.count((r) => r.referrerId === user.id && r.status === 'completed');
@@ -2446,11 +2942,16 @@ router.get('/referrals/status', (req, res) => {
     referredBy: user.referredBy || null,
     referralStatus: user.referralStatus || null,
   });
+  } catch (err) {
+    console.error('[API] GET /referrals/status failed:', err.message);
+    res.status(500).json({ success: false, error: err.message || 'Database persistence failed.' });
+  }
 });
 
 // 21. POST /api/referrals/claim - Claim referral bonus (+5 credits for friend)
-router.post('/referrals/claim', (req, res) => {
-  const userId = req.userId || req.headers['x-user-id'] || req.body.userId;
+router.post('/referrals/claim', async (req, res) => {
+  try {
+  const userId = resolveUserId(req, null);
   if (!userId) {
     return res.status(401).json({ success: false, error: 'Authentication required to claim referral.' });
   }
@@ -2464,12 +2965,20 @@ router.post('/referrals/claim', (req, res) => {
   }
 
   const result = claimReferralInternal(user, req.body?.referralCode);
+  await db.commitWrites();
   return res.status(result.status || 200).json(result);
+  } catch (err) {
+    console.error('[API] POST /referrals/claim failed:', err.message);
+    res.status(500).json({ success: false, error: err.message || 'Database persistence failed.' });
+  }
 });
 
 // 22. GET /api/autopilot/status - Autopilot Plan & Authorization Status
 router.get('/autopilot/status', (req, res) => {
-  const userId = req.userId || req.headers['x-user-id'] || req.query.userId;
+  const userId = resolveUserId(req, null);
+  if (process.env.NODE_ENV === 'production' && !userId) {
+    return res.status(401).json({ success: false, error: 'Authentication required.' });
+  }
   const sub = userId ? db.subscriptions.findOne((s) => s.userId === userId) : null;
   const activePlan = normalizePlan(sub?.plan || 'free');
 
@@ -2497,9 +3006,12 @@ router.get('/autopilot/status', (req, res) => {
 
 // 23. POST /api/autopilot/run-cycle - Execute Autopilot Discovery & Qualification
 router.post('/autopilot/run-cycle', (req, res) => {
-  const userId = req.userId || req.headers['x-user-id'] || req.body.userId;
+  const userId = resolveUserId(req, null);
+  if (process.env.NODE_ENV === 'production' && !userId) {
+    return res.status(401).json({ success: false, error: 'Authentication required.' });
+  }
   const sub = userId ? db.subscriptions.findOne((s) => s.userId === userId) : null;
-  const activePlan = normalizePlan(sub?.plan || req.body?.plan || 'free');
+  const activePlan = normalizePlan(sub?.plan || (process.env.NODE_ENV !== 'production' ? req.body?.plan : null) || 'free');
 
   // FREE and PLUS tiers strictly blocked (AUTOPILOT = PRO ONLY)
   if (!isProPlan(activePlan)) {
@@ -2535,10 +3047,14 @@ router.post('/autopilot/run-cycle', (req, res) => {
 });
 
 // 24. POST /api/autopilot/approve - Approve & Dispatch Autopilot Outreach Lead
-router.post('/autopilot/approve', (req, res) => {
-  const userId = req.userId || req.headers['x-user-id'] || req.body.userId;
+router.post('/autopilot/approve', async (req, res) => {
+  try {
+  const userId = resolveUserId(req, null);
+  if (process.env.NODE_ENV === 'production' && !userId) {
+    return res.status(401).json({ success: false, error: 'Authentication required.' });
+  }
   const sub = userId ? db.subscriptions.findOne((s) => s.userId === userId) : null;
-  const activePlan = normalizePlan(sub?.plan || req.body?.plan || 'free');
+  const activePlan = normalizePlan(sub?.plan || (process.env.NODE_ENV !== 'production' ? req.body?.plan : null) || 'free');
 
   if (!isProPlan(activePlan)) {
     return res.status(403).json({
@@ -2574,6 +3090,7 @@ router.post('/autopilot/approve', (req, res) => {
 
   // Consume credit
   consumeApplicationCredit(userId, activePlan);
+  await db.commitWrites();
 
   return res.json({
     success: true,
@@ -2581,6 +3098,10 @@ router.post('/autopilot/approve', (req, res) => {
     outreachStatus: 'DEMO_SENT',
     message: 'Outreach dispatched successfully.',
   });
+  } catch (err) {
+    console.error('[API] POST /autopilot/approve failed:', err.message);
+    res.status(500).json({ success: false, error: err.message || 'Database persistence failed.' });
+  }
 });
 
 // ==================================================
@@ -2677,7 +3198,7 @@ router.post('/ai/generate-application', async (req, res) => {
     return res.status(400).json({ success: false, error: 'Job and Profile are required.' });
   }
 
-  const effectiveUserId = req.userId || req.headers['x-user-id'] || req.body?.userId || profile?.userId || profile?.id;
+  const effectiveUserId = resolveUserId(req, profile?.userId || profile?.id);
   const activePlan = getUserPlan(effectiveUserId);
 
   const requestedTone = req.body.tone || req.body.mode || (isFreePlan(activePlan) ? 'Short & Direct' : 'Professional');
@@ -2738,7 +3259,7 @@ router.post('/ai/generate-application', async (req, res) => {
 
 // 2. Google Translate with Plan Gating (Pro only)
 router.post(['/ai/translate', '/applications/translate'], async (req, res) => {
-  const effectiveUserId = req.userId || req.headers['x-user-id'] || req.body?.userId;
+  const effectiveUserId = resolveUserId(req, null);
   const activePlan = getUserPlan(effectiveUserId);
 
   if (!isProPlan(activePlan)) {
@@ -2846,8 +3367,9 @@ const V1_PLAN_PRICES = {
 };
 
 // POST /api/payments/create-order
-router.post('/payments/create-order', (req, res) => {
-  const effectiveUserId = req.userId || req.headers['x-user-id'] || req.body?.userId;
+router.post('/payments/create-order', async (req, res) => {
+  try {
+  const effectiveUserId = resolveUserId(req, null);
   if (!effectiveUserId) {
     return res.status(401).json({ success: false, error: 'Authentication required.' });
   }
@@ -2914,7 +3436,7 @@ router.post('/payments/create-order', (req, res) => {
   };
 
   if (db.paymentOrders) {
-    db.paymentOrders.insert(newOrder);
+    await db.paymentOrders.insertAsync(newOrder);
   }
 
   return res.status(201).json({
@@ -2924,11 +3446,16 @@ router.post('/payments/create-order', (req, res) => {
     provider: process.env.PAYMENT_PROVIDER || 'razorpay',
     message: 'Order created successfully. Ready for client checkout.',
   });
+  } catch (err) {
+    console.error('[POST /api/payments/create-order Error]:', err.message);
+    return res.status(500).json({ success: false, error: 'Failed to create payment order in database.' });
+  }
 });
 
 // POST /api/payments/verify
-router.post('/payments/verify', (req, res) => {
-  const effectiveUserId = req.userId || req.headers['x-user-id'] || req.body?.userId;
+router.post('/payments/verify', async (req, res) => {
+  try {
+  const effectiveUserId = resolveUserId(req, null);
   if (!effectiveUserId) {
     return res.status(401).json({ success: false, error: 'Authentication required.' });
   }
@@ -3046,6 +3573,8 @@ router.post('/payments/verify', (req, res) => {
     db.users.update(user.id, { plan: cleanPlan, updatedAt: now.toISOString() });
   }
 
+  await db.commitWrites();
+
   return res.json({
     success: true,
     verified: true,
@@ -3054,6 +3583,10 @@ router.post('/payments/verify', (req, res) => {
     transaction: txnRecord,
     message: `Payment verified. Upgraded to ${cleanPlan.toUpperCase()} plan successfully!`,
   });
+  } catch (err) {
+    console.error('[POST /api/payments/verify Error]:', err.message);
+    return res.status(500).json({ success: false, error: 'Failed to verify and persist payment.' });
+  }
 });
 
 // POST /api/payments/webhook

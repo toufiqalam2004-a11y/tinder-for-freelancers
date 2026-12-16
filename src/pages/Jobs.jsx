@@ -49,6 +49,8 @@ import {
   getUserJobState,
   setUserJobState,
   getUserSavedJobIds,
+  getAuth,
+  syncJobStatesFromServer,
 } from '../data/storage.js';
 import { DEMO_SAMPLE_POSTS, processPostToJob } from '../services/jobClassifier.js';
 import { createPost, createSavedSearch, createNotification, createApplication } from '../data/models.js';
@@ -153,15 +155,19 @@ const Jobs = () => {
     }
   }, [demoActive, profile]);
 
-  // Sync jobs from server API on mount
+  // Sync jobs and per-user job states from server API on mount
   useEffect(() => {
     let isMounted = true;
     async function syncBackendJobs() {
       try {
-        const token = localStorage.getItem('tf_auth_token');
-        const res = await fetch(getApiUrl('/jobs'), {
-          headers: token ? { Authorization: `Bearer ${token}` } : {},
-        });
+        const auth = getAuth() || {};
+        const headers = {};
+        if (auth.token) headers['Authorization'] = `Bearer ${auth.token}`;
+        if (auth.userId) headers['x-user-id'] = auth.userId;
+
+        await syncJobStatesFromServer().catch(() => {});
+
+        const res = await fetch(getApiUrl('/jobs'), { headers });
         if (res.ok) {
           const data = await res.json();
           if (data.success && Array.isArray(data.jobs) && data.jobs.length > 0) {
@@ -177,11 +183,11 @@ const Jobs = () => {
             }
             if (modified) {
               saveJobs(current);
-              if (isMounted) {
-                setJobs([...current]);
-              }
             }
           }
+        }
+        if (isMounted) {
+          setJobs([...getJobs()]);
         }
       } catch (err) {
         console.error('Failed to sync backend jobs', err);
@@ -754,7 +760,7 @@ const Jobs = () => {
         <div className="flex items-center justify-between">
           <div>
             <p className="text-text-secondary text-xs">Good to see you 👋</p>
-            <h1 className="text-2xl font-bold mt-0.5 text-text-primary">{profile?.name || 'Toufiq'}</h1>
+            <h1 className="text-2xl font-bold mt-0.5 text-text-primary">{profile?.name || 'Freelancer'}</h1>
           </div>
 
           {/* Mode Switcher: Swipe Deck vs List & Refresh */}

@@ -68,8 +68,37 @@ const ProfileSetup = () => {
   const [availability, setAvailability] = useState(profile?.availability || 'Immediately');
 
   // CV Upload
-  const [cvFileName, setCvFileName] = useState(profile?.cvUrl ? 'demo-cv.pdf' : '');
+  const [cvFileName, setCvFileName] = useState(profile?.cvFileName || (profile?.cvUrl ? 'demo-cv.pdf' : ''));
   const [errors, setErrors] = useState({});
+
+  const syncedProfileIdRef = React.useRef(profile?.id || null);
+  useEffect(() => {
+    if (!profile) return;
+    if (syncedProfileIdRef.current === profile.id && (name || email || primaryRole)) return;
+    syncedProfileIdRef.current = profile.id;
+    if (profile.name && !name) setName(profile.name);
+    if (profile.username && !username) setUsername(profile.username);
+    if (profile.email && !email) setEmail(profile.email);
+    if (profile.profession && !profession) setProfession(profile.profession);
+    if ((profile.primaryRole || profile.profession) && !primaryRole) setPrimaryRole(profile.primaryRole || profile.profession);
+    if (Array.isArray(profile.secondaryRoles) && secondaryRoles.length === 0 && profile.secondaryRoles.length > 0) setSecondaryRoles(profile.secondaryRoles);
+    if (profile.category) setCategory(profile.category);
+    if (profile.specialization && !specialization) setSpecialization(profile.specialization);
+    if (profile.experience) setExperience(profile.experience);
+    if (profile.yearsOfExperience !== undefined) setYearsOfExperience(profile.yearsOfExperience);
+    if (profile.bio && !bio) setBio(profile.bio);
+    if (Array.isArray(profile.skills) && skills.length === 0 && profile.skills.length > 0) {
+      setSkills(profile.skills.map((s) => (typeof s === 'string' ? { name: s, level: 'Advanced', category: profile.category || 'Creative' } : s)));
+    }
+    if (Array.isArray(profile.portfolioLinks) && profile.portfolioLinks.length > 0 && !portfolioLinks[0]?.url) {
+      setPortfolioLinks(profile.portfolioLinks);
+    } else if (profile.portfolioUrl && !portfolioLinks[0]?.url) {
+      setPortfolioLinks([{ id: 'port-1', title: 'Main Portfolio', url: profile.portfolioUrl, isPrimary: true }]);
+    }
+    if ((profile.cvFileName || profile.cvUrl) && !cvFileName) {
+      setCvFileName(profile.cvFileName || 'demo-cv.pdf');
+    }
+  }, [profile]);
 
   // Dynamic Profile Strength
   const previewProfile = {

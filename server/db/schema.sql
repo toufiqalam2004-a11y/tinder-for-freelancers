@@ -515,3 +515,153 @@ CREATE TABLE IF NOT EXISTS activities (
 
 CREATE INDEX IF NOT EXISTS idx_activities_type ON activities(type);
 CREATE INDEX IF NOT EXISTS idx_activities_created_at ON activities(created_at DESC);
+
+-- =====================================================================
+-- 20. DEVICE BINDINGS (Session & Device Association)
+-- =====================================================================
+CREATE TABLE IF NOT EXISTS device_bindings (
+    id TEXT PRIMARY KEY,
+    device_id TEXT NOT NULL,
+    bound_user_id TEXT REFERENCES users(id) ON DELETE CASCADE,
+    bound_account_id TEXT,
+    bound_phone TEXT,
+    bound_at TIMESTAMPTZ DEFAULT NOW(),
+    last_active_at TIMESTAMPTZ DEFAULT NOW(),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_device_bindings_device_id ON device_bindings(device_id);
+CREATE INDEX IF NOT EXISTS idx_device_bindings_user_id ON device_bindings(bound_user_id);
+
+-- =====================================================================
+-- 21. LEADS (Autopilot & Qualified Client Leads)
+-- =====================================================================
+CREATE TABLE IF NOT EXISTS leads (
+    id TEXT PRIMARY KEY,
+    user_id TEXT REFERENCES users(id) ON DELETE CASCADE,
+    source_post_id TEXT,
+    title TEXT DEFAULT '',
+    company TEXT DEFAULT '',
+    platform VARCHAR(32) DEFAULT 'manual',
+    source_url TEXT DEFAULT '',
+    status VARCHAR(32) NOT NULL DEFAULT 'new',
+    qualification_score INTEGER DEFAULT 0,
+    follow_up_count INTEGER DEFAULT 0,
+    data JSONB DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_leads_user_id ON leads(user_id);
+CREATE INDEX IF NOT EXISTS idx_leads_status ON leads(status);
+
+-- =====================================================================
+-- 22. NOTIFICATIONS (User Alerts & Feed Notifications)
+-- =====================================================================
+CREATE TABLE IF NOT EXISTS notifications (
+    id TEXT PRIMARY KEY,
+    user_id TEXT REFERENCES users(id) ON DELETE CASCADE,
+    job_id TEXT,
+    type VARCHAR(64) DEFAULT 'info',
+    title TEXT DEFAULT '',
+    message TEXT DEFAULT '',
+    read BOOLEAN NOT NULL DEFAULT FALSE,
+    data JSONB DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_notifications_user_id ON notifications(user_id);
+
+-- =====================================================================
+-- 23. TASKS (Background / Agent Task Records)
+-- =====================================================================
+CREATE TABLE IF NOT EXISTS tasks (
+    id TEXT PRIMARY KEY,
+    user_id TEXT REFERENCES users(id) ON DELETE CASCADE,
+    type VARCHAR(64) DEFAULT 'task',
+    status VARCHAR(32) NOT NULL DEFAULT 'pending',
+    payload JSONB DEFAULT '{}'::jsonb,
+    result JSONB DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_tasks_user_id ON tasks(user_id);
+
+-- =====================================================================
+-- 24. SOURCE HEALTH (Platform Sync Diagnostics)
+-- =====================================================================
+CREATE TABLE IF NOT EXISTS source_health (
+    id TEXT PRIMARY KEY,
+    source_id TEXT,
+    user_id TEXT REFERENCES users(id) ON DELETE CASCADE,
+    name TEXT DEFAULT '',
+    platform VARCHAR(32) DEFAULT 'reddit',
+    status VARCHAR(32) NOT NULL DEFAULT 'connected',
+    latency_ms INTEGER DEFAULT 0,
+    last_sync_at TIMESTAMPTZ,
+    message TEXT DEFAULT '',
+    item_count INTEGER DEFAULT 0,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_source_health_source_id ON source_health(source_id);
+
+-- =====================================================================
+-- 25. TRANSACTIONS (Credit Top-Ups & Ledger Records)
+-- =====================================================================
+CREATE TABLE IF NOT EXISTS transactions (
+    id TEXT PRIMARY KEY,
+    user_id TEXT REFERENCES users(id) ON DELETE CASCADE,
+    type VARCHAR(64) DEFAULT 'credit_topup',
+    package_id TEXT,
+    amount NUMERIC(10, 2) DEFAULT 0,
+    currency VARCHAR(8) DEFAULT 'INR',
+    credits_added INTEGER DEFAULT 0,
+    status VARCHAR(32) DEFAULT 'Successful',
+    is_demo BOOLEAN NOT NULL DEFAULT TRUE,
+    metadata JSONB DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_transactions_user_id ON transactions(user_id);
+
+-- =====================================================================
+-- 26. NON-DESTRUCTIVE COMPATIBILITY COLUMNS FOR EXISTING TABLES
+-- =====================================================================
+ALTER TABLE users ADD COLUMN IF NOT EXISTS timezone TEXT DEFAULT 'UTC';
+ALTER TABLE profiles ADD COLUMN IF NOT EXISTS cv_file_name TEXT;
+ALTER TABLE sources ADD COLUMN IF NOT EXISTS source_name TEXT;
+ALTER TABLE sources ADD COLUMN IF NOT EXISTS source_url TEXT;
+ALTER TABLE sources ADD COLUMN IF NOT EXISTS source_type VARCHAR(32);
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ DEFAULT NOW();
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS remote BOOLEAN DEFAULT TRUE;
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS job_category VARCHAR(64);
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS job_quality VARCHAR(32);
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS required_skills JSONB DEFAULT '[]'::jsonb;
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS source_name TEXT;
+ALTER TABLE applications ADD COLUMN IF NOT EXISTS notes TEXT;
+ALTER TABLE applications ADD COLUMN IF NOT EXISTS status_note TEXT;
+ALTER TABLE applications ADD COLUMN IF NOT EXISTS draft_pitch TEXT;
+ALTER TABLE applications ADD COLUMN IF NOT EXISTS pitch TEXT;
+ALTER TABLE applications ADD COLUMN IF NOT EXISTS applied_at TIMESTAMPTZ;
+ALTER TABLE applications ADD COLUMN IF NOT EXISTS application_method VARCHAR(64);
+ALTER TABLE applications ADD COLUMN IF NOT EXISTS match_reasons JSONB DEFAULT '[]'::jsonb;
+ALTER TABLE applications ADD COLUMN IF NOT EXISTS failure_reason TEXT;
+ALTER TABLE applications ADD COLUMN IF NOT EXISTS metadata JSONB DEFAULT '{}'::jsonb;
+ALTER TABLE preferences ADD COLUMN IF NOT EXISTS data JSONB DEFAULT '{}'::jsonb;
+ALTER TABLE preferences ADD COLUMN IF NOT EXISTS job_states JSONB DEFAULT '{}'::jsonb;
+ALTER TABLE activities ADD COLUMN IF NOT EXISTS user_id TEXT;
+ALTER TABLE activities ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ DEFAULT NOW();
+
+-- Ensure applications.status CHECK constraint supports all application lifecycle states
+ALTER TABLE applications DROP CONSTRAINT IF EXISTS applications_status_check;
+ALTER TABLE applications ADD CONSTRAINT applications_status_check CHECK (
+    status IN ('draft', 'applied', 'viewed', 'saved', 'replied', 'interview', 'shortlisted', 'negotiation', 'rejected', 'hired', 'closed', 'accepted')
+);
+
+-- Ensure metadata JSONB columns exist across core tables so extended fields are never discarded
+ALTER TABLE users ADD COLUMN IF NOT EXISTS metadata JSONB DEFAULT '{}'::jsonb;
+ALTER TABLE profiles ADD COLUMN IF NOT EXISTS metadata JSONB DEFAULT '{}'::jsonb;
+ALTER TABLE sources ADD COLUMN IF NOT EXISTS metadata JSONB DEFAULT '{}'::jsonb;
+ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS metadata JSONB DEFAULT '{}'::jsonb;
+ALTER TABLE quotas ADD COLUMN IF NOT EXISTS metadata JSONB DEFAULT '{}'::jsonb;
+ALTER TABLE rewards ADD COLUMN IF NOT EXISTS metadata JSONB DEFAULT '{}'::jsonb;

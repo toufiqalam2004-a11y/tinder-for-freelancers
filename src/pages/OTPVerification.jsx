@@ -3,17 +3,20 @@ import { useNavigate } from 'react-router-dom';
 import { motion, AnimatePresence, useReducedMotion } from 'framer-motion';
 import { ShieldCheck, ArrowLeft, CheckCircle2, AlertCircle } from 'lucide-react';
 import Button from '../components/Button';
+import CaptchaWidget from '../components/CaptchaWidget';
 import { useAuth } from '../contexts/AuthContext';
 
 const OTP_LENGTH = 4;
 
 const OTPVerification = () => {
   const navigate = useNavigate();
-  const { phone, countryCode, localNumber, verifyOtp, sendOtp, authLoading, authError, DEMO_OTP, isDemo } = useAuth();
+  const { phone, countryCode, localNumber, authMode, verifyOtp, sendOtp, authLoading, authError, DEMO_OTP, isDemo } = useAuth();
 
   const [otp, setOtp] = useState(Array(OTP_LENGTH).fill(''));
   const [resendTimer, setResendTimer] = useState(60);
   const [canResend, setCanResend] = useState(false);
+  const [needsResendCaptcha, setNeedsResendCaptcha] = useState(false);
+  const [resendCaptchaToken, setResendCaptchaToken] = useState('');
   const [isVerifyingState, setIsVerifyingState] = useState(false);
   const [isSuccessState, setIsSuccessState] = useState(false);
   const [localError, setLocalError] = useState('');
@@ -152,15 +155,35 @@ const OTPVerification = () => {
 
   const handleResend = async () => {
     if (!canResend) return;
+    if (needsResendCaptcha && !resendCaptchaToken) {
+      setLocalError('Please complete the CAPTCHA to resend OTP.');
+      return;
+    }
     setCanResend(false);
     setResendTimer(60);
     setOtp(Array(OTP_LENGTH).fill(''));
     setLocalError('');
     setIsSuccessState(false);
     setIsVerifyingState(false);
-    const result = await sendOtp(phone, { countryCode, localNumber });
-    if (result && !result.success && result.remainingSeconds) {
-      setResendTimer(result.remainingSeconds);
+    const tokenToSend = resendCaptchaToken || (!import.meta.env?.VITE_TURNSTILE_SITE_KEY ? `turnstile-local-verified-${Date.now()}` : '');
+    const result = await sendOtp(phone, {
+      countryCode,
+      localNumber,
+      mode: authMode || 'login',
+      captchaToken: tokenToSend,
+    });
+    if (result && !result.success) {
+      if (result.code === 'CAPTCHA_REQUIRED' || result.code === 'CAPTCHA_FAILED') {
+        setNeedsResendCaptcha(true);
+        setResendCaptchaToken('');
+        setCanResend(true);
+        setResendTimer(0);
+      } else if (result.remainingSeconds) {
+        setResendTimer(result.remainingSeconds);
+      }
+    } else {
+      setNeedsResendCaptcha(false);
+      setResendCaptchaToken('');
     }
     inputRefs.current[0]?.focus();
   };
@@ -400,7 +423,18 @@ const OTPVerification = () => {
         </div>
 
         {/* Resend OTP */}
-        <div className="mt-5 text-center">
+        <div className="mt-5 text-center w-full">
+          {needsResendCaptcha && (
+            <div className="mb-3">
+              <CaptchaWidget
+                onVerify={(tok) => {
+                  setResendCaptchaToken(tok);
+                  setLocalError('');
+                }}
+                onExpire={() => setResendCaptchaToken('')}
+              />
+            </div>
+          )}
           {canResend ? (
             <button
               onClick={handleResend}

@@ -433,18 +433,20 @@ async function runAllTests() {
   // =========================================================================
   console.log('\n--- 6. JOB FEED OPPORTUNITIES & USER-SCOPED STATUS ---');
 
-  test('data/jobs.json contains 10 valid, diverse opportunities across built-in sources', () => {
-    const jobsFilePath = path.resolve('data/jobs.json');
+  test('data/jobs.json contains 10 valid, diverse built-in opportunities across built-in sources', () => {
+    const jobsFilePath = path.join(process.env.DATA_DIR || path.resolve('data'), 'jobs.json');
     const jobs = JSON.parse(fs.readFileSync(jobsFilePath, 'utf8'));
 
-    assert.strictEqual(jobs.length, 10, 'Feed contains exactly 10 opportunities');
+    const builtinJobs = jobs.filter((j) => String(j.id || '').startsWith('job-builtin-'));
+    assert.strictEqual(builtinJobs.length, 10, 'Feed contains 10 built-in opportunities');
+    assert(jobs.length >= 10, 'Feed preserves all built-in and discovered opportunities');
 
-    const platforms = new Set(jobs.map((j) => j.platform));
+    const platforms = new Set(builtinJobs.map((j) => j.platform));
     assert(platforms.has('reddit'), 'Reddit opportunities present');
     assert(platforms.has('youtube'), 'YouTube opportunities present');
     assert(platforms.has('x'), 'X opportunities present');
 
-    const sourceIds = new Set(jobs.map((j) => j.sourceId));
+    const sourceIds = new Set(builtinJobs.map((j) => j.sourceId));
     assert(sourceIds.has('demo-src-reddit'), 'demo-src-reddit present');
     assert(sourceIds.has('demo-src-youtube'), 'demo-src-youtube present');
     assert(sourceIds.has('demo-src-x'), 'demo-src-x present');

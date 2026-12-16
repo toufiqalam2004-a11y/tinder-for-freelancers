@@ -473,7 +473,20 @@ export class SubscriptionService {
             (phone && current.phone === phone) ||
             current.userId === 'user-default';
 
-          if (serverPlan !== currentPlan || !subBelongsToCurrentUser) {
+          const serverEnd = data.subscription.currentPeriodEnd || data.subscription.endDate || null;
+          const localEnd = current.currentPeriodEnd || current.endDate || null;
+          const serverCancel = Boolean(data.subscription.cancelAtPeriodEnd);
+          const localCancel = Boolean(current.cancelAtPeriodEnd);
+          const serverCreditsLen = Array.isArray(data.subscription.credits) ? data.subscription.credits.length : 0;
+          const localCreditsLen = Array.isArray(current.credits) ? current.credits.length : 0;
+
+          if (
+            serverPlan !== currentPlan ||
+            !subBelongsToCurrentUser ||
+            serverEnd !== localEnd ||
+            serverCancel !== localCancel ||
+            serverCreditsLen !== localCreditsLen
+          ) {
             const updated = {
               ...current,
               ...data.subscription,

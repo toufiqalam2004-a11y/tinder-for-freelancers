@@ -615,6 +615,22 @@ export function setUserJobState(jobId, state, userId = null) {
     }
   }
 
+  if (typeof window !== 'undefined' && typeof fetch !== 'undefined' && uid && uid !== 'user-default') {
+    try {
+      const auth = getAuth() || {};
+      if (auth.token || auth.userId) {
+        const headers = { 'Content-Type': 'application/json' };
+        if (auth.token) headers['Authorization'] = `Bearer ${auth.token}`;
+        headers['x-user-id'] = uid;
+        fetch(getApiUrl(`/jobs/${encodeURIComponent(strId)}/state`), {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ state: normalizedState }),
+        }).catch(() => {});
+      }
+    } catch {}
+  }
+
   if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
     window.dispatchEvent(
       new CustomEvent('tf_job_state_changed', {
@@ -622,6 +638,29 @@ export function setUserJobState(jobId, state, userId = null) {
       })
     );
   }
+}
+
+export async function syncJobStatesFromServer() {
+  if (typeof window === 'undefined' || typeof fetch === 'undefined') return {};
+  try {
+    const auth = getAuth() || {};
+    const uid = getCurrentUserId();
+    if (!uid || uid === 'user-default' || (!auth.token && !auth.userId)) return {};
+    const headers = {};
+    if (auth.token) headers['Authorization'] = `Bearer ${auth.token}`;
+    headers['x-user-id'] = uid;
+    const res = await fetch(getApiUrl('/jobs/states'), { headers });
+    if (!res.ok) return {};
+    const data = await res.json();
+    if (data.success && data.jobStates && typeof data.jobStates === 'object') {
+      const key = `tf_user_job_states_${uid}`;
+      const localStates = getItem(key) || {};
+      const merged = { ...data.jobStates, ...localStates };
+      setItem(key, merged);
+      return merged;
+    }
+  } catch {}
+  return {};
 }
 
 export function getUserSavedJobIds(userId = null) {
@@ -816,7 +855,7 @@ export function updateApplication(id, updates) {
       setUserJobState(all[index].jobId, updates.status, all[index].userId || getCurrentUserId());
     }
 
-    // Live Sync with server backend database
+    // Live Sync with server backend database (PATCH if token exists, else POST)
     try {
       const auth = getAuth() || {};
       const token = auth.token;
@@ -825,11 +864,40 @@ export function updateApplication(id, updates) {
       const uid = all[index]?.userId || getCurrentUserId();
       if (uid && uid !== 'user-default') headers['x-user-id'] = uid;
 
-      fetch(getApiUrl('/applications'), {
-        method: 'POST',
-        headers,
-        body: JSON.stringify(all[index]),
-      }).catch(() => {});
+      if (token) {
+        const patchPayload = {};
+        if (updates.status !== undefined) patchPayload.status = updates.status;
+        if (updates.statusNote !== undefined) patchPayload.statusNote = updates.statusNote;
+        if (updates.notes !== undefined) patchPayload.notes = updates.notes;
+        if (updates.draftPitch !== undefined) patchPayload.draftPitch = updates.draftPitch;
+        if (updates.pitch !== undefined) patchPayload.pitch = updates.pitch;
+        if (updates.message !== undefined) patchPayload.message = updates.message;
+
+        fetch(getApiUrl(`/applications/${encodeURIComponent(id)}`), {
+          method: 'PATCH',
+          headers,
+          body: JSON.stringify(patchPayload),
+        })
+          .then((res) => {
+            if (res.status === 404) {
+              return fetch(getApiUrl('/applications'), {
+                method: 'POST',
+                headers,
+                body: JSON.stringify(all[index]),
+              });
+            }
+            return res;
+          })
+          .catch((err) => {
+            console.warn('Application update sync warning:', err?.message);
+          });
+      } else {
+        fetch(getApiUrl('/applications'), {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(all[index]),
+        }).catch(() => {});
+      }
     } catch {}
 
     if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
@@ -857,6 +925,21 @@ export function deleteApplication(id) {
   const trash = getItem(STORAGE_KEYS.APPLICATIONS_TRASH) || [];
   setItem(STORAGE_KEYS.APPLICATIONS_TRASH, [{ ...target, deletedAt: new Date().toISOString() }, ...trash].slice(0, 100));
 
+  // Live Sync deletion with server backend database
+  if (typeof window !== 'undefined' && typeof fetch !== 'undefined') {
+    try {
+      const auth = getAuth() || {};
+      if (auth.token) {
+        fetch(getApiUrl(`/applications/${encodeURIComponent(id)}`), {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${auth.token}` },
+        }).catch((err) => {
+          console.warn('Application delete sync warning:', err?.message);
+        });
+      }
+    } catch {}
+  }
+
   if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
     window.dispatchEvent(
       new CustomEvent('tf_applications_changed', { detail: { deletedId: id } })
@@ -864,6 +947,57 @@ export function deleteApplication(id) {
   }
 
   return true;
+}
+
+export async function syncApplicationsFromServer() {
+  if (typeof window === 'undefined' || typeof fetch === 'undefined') return [];
+  const auth = getAuth() || {};
+  const uid = getCurrentUserId();
+  if (!uid || uid === 'user-default' || (!auth.token && !auth.userId)) {
+    return getApplications(uid);
+  }
+
+  const headers = {};
+  if (auth.token) headers['Authorization'] = `Bearer ${auth.token}`;
+  headers['x-user-id'] = uid;
+
+  const res = await fetch(getApiUrl('/applications'), { headers });
+  if (!res.ok) {
+    throw new Error(`Failed to load applications (${res.status})`);
+  }
+  const data = await res.json();
+  if (!data.success || !Array.isArray(data.applications)) {
+    return getApplications(uid);
+  }
+
+  const all = getItem(STORAGE_KEYS.APPLICATIONS) || [];
+  const otherUsersApps = all.filter((a) => a && a.userId && a.userId !== uid);
+  const localUserApps = all.filter((a) => a && (a.userId === uid || !a.userId));
+  const mergedMap = new Map();
+
+  for (const a of localUserApps) {
+    if (a?.id) mergedMap.set(a.id, { ...a, userId: uid });
+  }
+  for (const srvApp of data.applications) {
+    if (!srvApp?.id) continue;
+    const prev = mergedMap.get(srvApp.id);
+    if (!prev || new Date(srvApp.updatedAt || srvApp.createdAt || 0) >= new Date(prev.updatedAt || prev.createdAt || 0)) {
+      mergedMap.set(srvApp.id, { ...prev, ...srvApp, userId: uid });
+    }
+    if (srvApp.jobId && srvApp.status) {
+      const statesKey = `tf_user_job_states_${uid}`;
+      const st = getItem(statesKey) || {};
+      st[String(srvApp.jobId)] = String(srvApp.status).toLowerCase();
+      setItem(statesKey, st);
+    }
+  }
+
+  const mergedUserApps = Array.from(mergedMap.values());
+  setItem(STORAGE_KEYS.APPLICATIONS, [...mergedUserApps, ...otherUsersApps]);
+  if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+    window.dispatchEvent(new CustomEvent('tf_applications_changed', { detail: { synced: true, userId: uid } }));
+  }
+  return mergedUserApps;
 }
 
 export const PROTECTED_APPLICATION_STATUSES = ['interview', 'shortlisted', 'negotiation', 'hired'];
@@ -1444,6 +1578,47 @@ export function saveUserPreferences(prefs, userId = null) {
   const key = `tf_user_preferences_${uid}`;
   setItem(key, prefs);
   setItem(STORAGE_KEYS.USER_PREFERENCES, prefs);
+
+  if (typeof window !== 'undefined' && typeof fetch !== 'undefined' && uid && uid !== 'user-default') {
+    try {
+      const auth = getAuth() || {};
+      if (auth.token || auth.userId) {
+        const headers = { 'Content-Type': 'application/json' };
+        if (auth.token) headers['Authorization'] = `Bearer ${auth.token}`;
+        headers['x-user-id'] = uid;
+        fetch(getApiUrl('/preferences'), {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(prefs),
+        }).catch(() => {});
+      }
+    } catch {}
+  }
+}
+
+export async function syncPreferencesFromServer(userId = null) {
+  if (typeof window === 'undefined' || typeof fetch === 'undefined') return getUserPreferences(userId);
+  try {
+    const uid = userId || getCurrentUserId();
+    const auth = getAuth() || {};
+    if (!uid || uid === 'user-default' || (!auth.token && !auth.userId)) return getUserPreferences(uid);
+    const headers = {};
+    if (auth.token) headers['Authorization'] = `Bearer ${auth.token}`;
+    headers['x-user-id'] = uid;
+    const res = await fetch(getApiUrl('/preferences'), { headers });
+    if (res.ok) {
+      const data = await res.json();
+      if (data.success && data.preferences) {
+        const current = getUserPreferences(uid);
+        const merged = { ...current, ...data.preferences };
+        const key = `tf_user_preferences_${uid}`;
+        setItem(key, merged);
+        setItem(STORAGE_KEYS.USER_PREFERENCES, merged);
+        return merged;
+      }
+    }
+  } catch {}
+  return getUserPreferences(userId);
 }
 
 export function getAutoDeletePreference() {

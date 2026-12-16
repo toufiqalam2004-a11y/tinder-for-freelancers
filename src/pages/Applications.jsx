@@ -37,6 +37,7 @@ import {
   cleanupOldApplications,
   isDemoMode,
   getCurrentUserId,
+  syncApplicationsFromServer,
 } from '../data/storage.js';
 import { APPLICATION_STATUS_CONFIG } from '../utils/constants';
 import toast from 'react-hot-toast';
@@ -113,6 +114,17 @@ const Applications = () => {
 
   useEffect(() => {
     refreshApplications(false);
+    setLoading(true);
+    syncApplicationsFromServer()
+      .then(() => {
+        refreshApplications(true);
+      })
+      .catch((err) => {
+        console.warn('[Applications] Server sync warning:', err?.message);
+      })
+      .finally(() => {
+        setLoading(false);
+      });
 
     const handleDataChange = () => {
       refreshApplications(true);
@@ -121,10 +133,12 @@ const Applications = () => {
     if (typeof window !== 'undefined') {
       window.addEventListener('tf_applications_changed', handleDataChange);
       window.addEventListener('tf_job_state_changed', handleDataChange);
+      window.addEventListener('tf_auth_changed', handleDataChange);
       window.addEventListener('storage', handleDataChange);
       return () => {
         window.removeEventListener('tf_applications_changed', handleDataChange);
         window.removeEventListener('tf_job_state_changed', handleDataChange);
+        window.removeEventListener('tf_auth_changed', handleDataChange);
         window.removeEventListener('storage', handleDataChange);
       };
     }

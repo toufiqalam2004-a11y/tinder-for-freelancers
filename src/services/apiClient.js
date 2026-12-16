@@ -9,13 +9,43 @@ import { getApiBaseUrl } from '../config/apiConfig.js';
 // Dynamically configurable production/development API base
 const API_BASE = getApiBaseUrl();
 
+function getAuthHeaders(extra = {}) {
+  const headers = { 'Content-Type': 'application/json', ...extra };
+  try {
+    if (typeof localStorage !== 'undefined' && typeof localStorage.getItem === 'function') {
+      const raw = localStorage.getItem('tf_auth');
+      if (raw) {
+        const auth = JSON.parse(raw);
+        if (auth.token && !headers['Authorization']) {
+          headers['Authorization'] = `Bearer ${auth.token}`;
+        }
+        const uid = auth.userId || auth.phone;
+        if (uid && !headers['x-user-id']) {
+          headers['x-user-id'] = uid;
+        }
+      }
+      const fallbackUid = localStorage.getItem('tf_current_user_id');
+      if (fallbackUid && !headers['x-user-id']) {
+        headers['x-user-id'] = fallbackUid;
+      }
+    }
+  } catch {
+    // Ignore storage access errors in non-browser contexts
+  }
+  return headers;
+}
+
 async function requestJson(path, options = {}) {
   try {
     const res = await fetch(`${API_BASE}${path}`, {
-      headers: { 'Content-Type': 'application/json', ...options.headers },
       ...options,
+      headers: getAuthHeaders(options.headers || {}),
     });
-    return await res.json();
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok && data.success === undefined) {
+      return { success: false, status: res.status, error: data.error || `Request failed (${res.status})`, ...data };
+    }
+    return data;
   } catch (err) {
     return { success: false, error: err.message };
   }
@@ -167,7 +197,7 @@ export const apiClient = {
     try {
       const res = await fetch(`${API_BASE}/sources/${source.id}/sync`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getAuthHeaders(),
         body: JSON.stringify({ source }),
       });
       if (!res.ok) throw new Error(`Sync failed: ${res.status}`);
@@ -180,6 +210,89 @@ export const apiClient = {
         addedJobs: [],
       };
     }
+  },
+
+  /**
+   * Jobs & Job States APIs
+   */
+  createJob(job) {
+    return requestJson('/jobs', { method: 'POST', body: JSON.stringify(job) });
+  },
+
+  getJobStates() {
+    return requestJson('/jobs/states');
+  },
+
+  setJobState(jobId, state) {
+    return requestJson(`/jobs/${encodeURIComponent(jobId)}/state`, {
+      method: 'POST',
+      body: JSON.stringify({ state }),
+    });
+  },
+
+  /**
+   * Applications APIs
+   */
+  getApplications() {
+    return requestJson('/applications');
+  },
+
+  updateApplication(id, updates) {
+    return requestJson(`/applications/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(updates),
+    });
+  },
+
+  deleteApplication(id) {
+    return requestJson(`/applications/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  },
+
+  /**
+   * Preferences APIs
+   */
+  getPreferences() {
+    return requestJson('/preferences');
+  },
+
+  savePreferences(prefs) {
+    return requestJson('/preferences', {
+      method: 'POST',
+      body: JSON.stringify(prefs),
+    });
+  },
+
+  /**
+   * Leads, Activities & Dashboard Stats APIs
+   */
+  getDashboardStats() {
+    return requestJson('/dashboard/stats');
+  },
+
+  getLeads() {
+    return requestJson('/leads');
+  },
+
+  createLead(lead) {
+    return requestJson('/leads', { method: 'POST', body: JSON.stringify(lead) });
+  },
+
+  updateLead(id, updates) {
+    return requestJson(`/leads/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(updates) });
+  },
+
+  deleteLead(id) {
+    return requestJson(`/leads/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  },
+
+  getActivities() {
+    return requestJson('/activities');
+  },
+
+  logActivity(activity) {
+    return requestJson('/activities', { method: 'POST', body: JSON.stringify(activity) });
   },
 
   /**

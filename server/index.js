@@ -1,11 +1,10 @@
 import 'dotenv/config';
 import express from 'express';
 import cors from 'cors';
-import dotenv from 'dotenv';
 import path from 'path';
 import fs from 'fs';
 import { fileURLToPath } from 'url';
-import apiRouter, { performServerAutoDelete } from './routes/api.js';
+import apiRouter, { performServerAutoDelete, claimReferralInternal } from './routes/api.js';
 import adminRouter from './routes/admin.js';
 import { activeSessions } from './sessions.js';
 import { db } from './database.js';
@@ -14,8 +13,7 @@ import { youtubeService } from './services/youtubeService.js';
 import { xService } from './services/xService.js';
 import { aiService } from './services/aiService.js';
 import { validatePhoneNumber, DEFAULT_COUNTRY_CODES } from '../src/utils/validators.js';
-
-dotenv.config();
+import { generateReferralCode } from '../src/utils/referralUtils.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -46,6 +44,11 @@ function parseOrigins(val) {
 }
 
 const KNOWN_DEPLOYMENT_ORIGINS = [
+  'https://tinderforfreelancers.in',
+  'https://www.tinderforfreelancers.in',
+  'https://app.tinderforfreelancers.in',
+  'https://admin.tinderforfreelancers.in',
+  'https://api.tinderforfreelancers.in',
   'https://tinder-for-freelancers.vercel.app',
   'https://tinder-for-freelancers.onrender.com',
 ];
@@ -169,7 +172,7 @@ app.use((req, res, next) => {
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   res.setHeader(
     'Content-Security-Policy',
-    "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self' http://localhost:* https:;"
+    "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com; img-src 'self' data: https:; connect-src 'self' http://localhost:* http://127.0.0.1:* https:;"
   );
   if (IS_PROD) {
     res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
@@ -253,38 +256,54 @@ export function authenticateToken(req, res, next) {
 // Session resolver middleware to populate req.userId and req.user when token is present
 app.use((req, res, next) => {
   const authHeader = req.headers['authorization'];
+  const hasAuthHeader = typeof authHeader === 'string' && authHeader.trim().length > 0;
   const token = authHeader && authHeader.startsWith('Bearer ') ? authHeader.split(' ')[1] : null;
-  if (token && activeSessions.has(token)) {
+  if (hasAuthHeader) {
+    if (!token) {
+      req.authError = 'Invalid authorization header.';
+      return next();
+    }
     const session = activeSessions.get(token);
-    if (Date.now() <= session.expiresAt) {
-      const user = db.users.findOne((u) => u.id === session.userId);
-      let isBanned = false;
-      if (user && user.status === 'banned') {
-        if (user.banType === 'temporary' && user.banUntil && Date.now() >= new Date(user.banUntil).getTime()) {
-          user.status = 'active';
-          user.banType = null;
-          user.banUntil = null;
-          db.users.update(user.id, user);
-        } else {
-          isBanned = true;
-        }
-      }
-      if (!isBanned) {
-        req.user = { id: session.userId, phone: session.phone };
-        req.userId = session.userId;
+    if (!session || Date.now() > session.expiresAt) {
+      if (session) activeSessions.delete(token);
+      req.authError = 'Invalid or expired session token.';
+      return next();
+    }
+    const user = db.users.findOne((u) => u.id === session.userId);
+    let isBanned = false;
+    if (user && user.status === 'banned') {
+      if (user.banType === 'temporary' && user.banUntil && Date.now() >= new Date(user.banUntil).getTime()) {
+        user.status = 'active';
+        user.banType = null;
+        user.banUntil = null;
+        db.users.update(user.id, user);
+      } else {
+        isBanned = true;
       }
     }
+    if (isBanned) {
+      req.authError = 'USER_BANNED';
+      return next();
+    }
+    req.user = { id: session.userId, phone: session.phone };
+    req.userId = session.userId;
   }
   next();
 });
 
-// 5. Health Check Endpoint
-app.get('/api/health', (req, res) => {
+// 5. Health Check Endpoints
+async function handleHealthCheck(req, res) {
+  const dbHealth = await db.checkHealth();
   res.json({
     status: 'healthy',
     timestamp: new Date().toISOString(),
+    uptimeSeconds: Math.floor(process.uptime()),
     backend: 'connected',
-    database: 'connected',
+    database: dbHealth.connected ? 'connected' : (db.isPostgres ? 'degraded_json_fallback' : 'connected'),
+    databaseEngine: db.engine,
+    postgresConnected: dbHealth.connected,
+    dbLatencyMs: dbHealth.latencyMs,
+    ...(dbHealth.error ? { dbNotice: dbHealth.error } : {}),
     services: {
       reddit: redditService.isConfigured() ? 'connected' : 'not_configured',
       youtube: youtubeService.isConfigured() ? 'connected' : 'not_configured',
@@ -293,7 +312,10 @@ app.get('/api/health', (req, res) => {
     },
     demoFallback: true,
   });
-});
+}
+
+app.get('/api/health', handleHealthCheck);
+app.get('/health', handleHealthCheck);
 
 // 6. Hardened Phone OTP Authentication with Persistence (Survives Restarts)
 class PersistentOtpStore {
@@ -356,7 +378,7 @@ class PersistentOtpStore {
     if (db.otpVerifications) {
       try {
         db.otpVerifications.delete(phone);
-      } catch {}
+      } catch { }
     }
     return true;
   }
@@ -695,7 +717,7 @@ app.post('/api/auth/send-otp', authLimiter, async (req, res) => {
 });
 
 // 9. Verify OTP with Device Binding & Single-Identity Account Resolution
-app.post('/api/auth/verify-otp', authLimiter, (req, res) => {
+app.post('/api/auth/verify-otp', authLimiter, async (req, res) => {
   try {
     const { code, otp } = req.body;
     const inputCode = code !== undefined && code !== null ? code : otp;
@@ -750,6 +772,7 @@ app.post('/api/auth/verify-otp', authLimiter, (req, res) => {
           error: 'Too many failed attempts. This OTP has been invalidated. Please request a new code.',
         });
       }
+      otpStore.set(sanitizedPhone, record);
       const remaining = 5 - record.attempts;
       return res.status(400).json({
         success: false,
@@ -764,13 +787,24 @@ app.post('/api/auth/verify-otp', authLimiter, (req, res) => {
     let user = findUserByPhone(sanitizedPhone);
     const isBrandNewUser = !user;
     if (!user) {
+      let refCode = generateReferralCode();
+      while (db.users.findOne((u) => u.referralCode === refCode)) {
+        refCode = generateReferralCode();
+      }
       user = {
         id: `user-${Date.now()}`,
         phone: sanitizedPhone,
         countryCode: validation.countryCode,
         localNumber: validation.localNumber,
         name: '',
+        role: 'user',
+        isAdmin: false,
+        plan: 'free',
+        status: 'active',
+        referralCode: refCode,
+        isNewUser: true,
         createdAt: new Date(now).toISOString(),
+        updatedAt: new Date(now).toISOString(),
       };
       db.users.insert(user);
 
@@ -782,21 +816,47 @@ app.post('/api/auth/verify-otp', authLimiter, (req, res) => {
           userId: user.id,
           phone: sanitizedPhone,
           plan: 'free',
+          billingCycle: 'monthly',
           status: 'active',
           currency: 'INR',
+          amountMajor: 0,
+          amountMinor: 0,
           price: 0,
           startDate: new Date(now).toISOString(),
           endDate: null,
+          currentPeriodStart: new Date(now).toISOString(),
+          currentPeriodEnd: null,
           credits: [],
           isDemo: true,
           updatedAt: new Date(now).toISOString(),
           createdAt: new Date(now).toISOString(),
         });
       }
-    } else if (!user.countryCode || !user.localNumber) {
-      user.countryCode = validation.countryCode;
-      user.localNumber = validation.localNumber;
+    } else if (!user.countryCode || !user.localNumber || !user.referralCode) {
+      user.countryCode = user.countryCode || validation.countryCode;
+      user.localNumber = user.localNumber || validation.localNumber;
+      if (!user.referralCode) {
+        let refCode = generateReferralCode();
+        while (db.users.findOne((u) => u.referralCode === refCode)) {
+          refCode = generateReferralCode();
+        }
+        user.referralCode = refCode;
+      }
       db.users.update(user.id, user);
+    }
+
+    // Optional atomic referral claim on new signup
+    let referralReward = null;
+    if (isBrandNewUser && req.body.referralCode) {
+      const refRes = claimReferralInternal(user, req.body.referralCode);
+      if (refRes && refRes.granted) {
+        referralReward = {
+          granted: true,
+          addedCredits: refRes.addedCredits,
+          rewardCredits: refRes.rewardCredits,
+          message: refRes.message,
+        };
+      }
     }
 
     // Device Binding (Track active device and account, allowing seamless account switching upon valid OTP)
@@ -838,7 +898,7 @@ app.post('/api/auth/verify-otp', authLimiter, (req, res) => {
       }
     }
 
-    // Create session with 7-day expiration
+    // Create session with 7-day expiration and guarantee persistent writes before returning 200
     const token = `tf-sess-${Date.now()}-${Math.random().toString(36).substring(2, 10)}`;
     activeSessions.set(token, {
       userId: user.id,
@@ -846,8 +906,11 @@ app.post('/api/auth/verify-otp', authLimiter, (req, res) => {
       countryCode: validation.countryCode,
       localNumber: validation.localNumber,
       role: user.role || 'user',
+      isAdmin: Boolean(user.isAdmin || user.role === 'admin'),
       expiresAt: Date.now() + 7 * 24 * 60 * 60 * 1000,
     });
+
+    await db.commitWrites();
 
     return res.json({
       success: true,
@@ -858,9 +921,11 @@ app.post('/api/auth/verify-otp', authLimiter, (req, res) => {
         localNumber: validation.localNumber,
         name: user.name,
         role: user.role || 'user',
+        referralCode: user.referralCode,
         isNewUser: isBrandNewUser,
       },
       isNewUser: isBrandNewUser,
+      referralReward,
       token,
     });
   } catch (err) {
@@ -919,35 +984,52 @@ app.use('/api', apiRouter);
 
 
 // 9. Data Migration Endpoint with User Scoping
-app.post('/api/data/migrate', (req, res) => {
-  const { profile, jobs, applications, sources, preferences, userId } = req.body;
-  const ownerId = userId || 'user-default';
+app.post('/api/data/migrate', async (req, res) => {
+  try {
+    if (req.authError) {
+      return res.status(401).json({ success: false, error: req.authError });
+    }
+    const { profile, jobs, applications, sources, preferences, userId } = req.body;
+    const ownerId = req.user?.id || (!IS_PROD ? (userId || 'user-default') : null);
+    if (!ownerId) {
+      return res.status(401).json({ success: false, error: 'Authentication required.' });
+    }
 
-  if (profile) {
-    db.profiles.insert({ ...profile, userId: ownerId, id: profile.id || `prof-${ownerId}` });
-  }
-  if (Array.isArray(jobs)) {
-    jobs.slice(0, 100).forEach((j) => db.jobs.insert({ ...j, userId: ownerId }));
-  }
-  if (Array.isArray(applications)) {
-    applications.slice(0, 100).forEach((a) => db.applications.insert({ ...a, userId: ownerId }));
-  }
-  if (Array.isArray(sources)) {
-    sources.slice(0, 20).forEach((s) => db.sources.insert({ ...s, userId: ownerId }));
-  }
-  if (preferences) {
-    db.preferences.insert({ id: `pref-${ownerId}`, userId: ownerId, ...preferences });
-  }
+    if (profile) {
+      await db.profiles.insertAsync({ ...profile, userId: ownerId, id: profile.id || `prof-${ownerId}` });
+    }
+    if (Array.isArray(jobs)) {
+      for (const j of jobs.slice(0, 100)) {
+        await db.jobs.insertAsync({ ...j, userId: ownerId });
+      }
+    }
+    if (Array.isArray(applications)) {
+      for (const a of applications.slice(0, 100)) {
+        await db.applications.insertAsync({ ...a, userId: ownerId });
+      }
+    }
+    if (Array.isArray(sources)) {
+      for (const s of sources.slice(0, 20)) {
+        await db.sources.insertAsync({ ...s, userId: ownerId });
+      }
+    }
+    if (preferences) {
+      await db.preferences.insertAsync({ id: `pref-${ownerId}`, userId: ownerId, ...preferences });
+    }
 
-  res.json({
-    success: true,
-    message: 'Local data safely migrated to backend database.',
-    stats: {
-      jobs: db.jobs.count(),
-      sources: db.sources.count(),
-      applications: db.applications.count(),
-    },
-  });
+    res.json({
+      success: true,
+      message: 'Local data safely migrated to backend database.',
+      stats: {
+        jobs: db.jobs.count(),
+        sources: db.sources.count(),
+        applications: db.applications.count(),
+      },
+    });
+  } catch (err) {
+    console.error('[Data Migrate Error]:', err.message);
+    res.status(500).json({ success: false, error: 'Database persistence failed.' });
+  }
 });
 
 // Dedicated APK Download Endpoint with proper Android MIME type
@@ -1061,13 +1143,16 @@ cleanupInterval.unref();
 // Graceful Shutdown Handling
 function handleShutdown(signal) {
   console.log(`\n[TF Backend Server] Received ${signal}. Starting graceful shutdown...`);
-  
+
   if (server) {
     // Stop accepting new connections
-    server.close(() => {
+    server.close(async () => {
       console.log('[TF Backend Server] Closed HTTP server connections.');
       try {
-        // Flush any pending database writes to disk
+        // Flush pending PostgreSQL writes and JSON database writes safely
+        if (typeof db.waitForPendingWrites === 'function') {
+          await db.waitForPendingWrites();
+        }
         if (typeof db.flushAll === 'function') {
           db.flushAll();
           console.log('[TF Backend Server] Flushed database state safely.');

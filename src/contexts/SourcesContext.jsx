@@ -1,6 +1,8 @@
 import { createContext, useContext, useState, useCallback, useMemo, useEffect } from 'react';
 import {
   getSources,
+  getBuiltinSources,
+  saveSources,
   addSource as persistAdd,
   removeSource as persistRemove,
   updateSource as persistUpdate,
@@ -128,8 +130,14 @@ export function SourcesProvider({ children }) {
           err.code = 'DUPLICATE_SOURCE';
           throw err;
         }
+        if (!res.ok) {
+          const json = await res.json().catch(() => ({}));
+          const err = new Error(json.error || json.message || `Failed to save source (${res.status})`);
+          err.code = json.code || 'SOURCE_SAVE_FAILED';
+          throw err;
+        }
       } catch (e) {
-        if (e.code === 'SOURCE_LIMIT_REACHED' || e.code === 'DUPLICATE_SOURCE') {
+        if (e.code === 'SOURCE_LIMIT_REACHED' || e.code === 'DUPLICATE_SOURCE' || e.code === 'SOURCE_SAVE_FAILED') {
           throw e;
         }
         // If network error, continue with local storage
