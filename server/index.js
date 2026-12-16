@@ -527,6 +527,14 @@ async function verifyCaptchaToken(token, req) {
   }
 
   const turnstileSecret = process.env.TURNSTILE_SECRET_KEY;
+  if (IS_PROD && (!turnstileSecret || !String(turnstileSecret).trim())) {
+    return {
+      success: false,
+      status: 503,
+      code: 'CAPTCHA_NOT_CONFIGURED',
+      error: 'Production CAPTCHA verification is not configured (TURNSTILE_SECRET_KEY missing).',
+    };
+  }
   if (turnstileSecret && IS_PROD) {
     if (!token) {
       return {
@@ -614,7 +622,7 @@ app.post('/api/auth/send-otp', authLimiter, async (req, res) => {
     // 1. CAPTCHA Verification (MUST happen before OTP generation, sending, and rate-limiting)
     const captchaResult = await verifyCaptchaToken(captchaToken, req);
     if (!captchaResult.success) {
-      return res.status(400).json({
+      return res.status(captchaResult.status || 400).json({
         success: false,
         code: captchaResult.code || 'CAPTCHA_FAILED',
         error: captchaResult.error || 'Please complete the CAPTCHA.',
@@ -678,12 +686,26 @@ app.post('/api/auth/send-otp', authLimiter, async (req, res) => {
       });
     }
 
+    // Demo OTP is strictly disabled in production (IS_PROD === true).
+    const allowDemoOtp = !IS_PROD && process.env.ENABLE_DEMO_OTP !== 'false';
+    const hasSmsProvider = Boolean(
+      (process.env.TWILIO_ACCOUNT_SID && process.env.TWILIO_AUTH_TOKEN && process.env.TWILIO_PHONE_NUMBER) ||
+      process.env.MSG91_AUTH_KEY ||
+      process.env.SMS_PROVIDER_API_KEY
+    );
+
+    if (!allowDemoOtp && !hasSmsProvider) {
+      return res.status(503).json({
+        success: false,
+        code: 'SMS_PROVIDER_NOT_CONFIGURED',
+        error: 'SMS OTP delivery provider is not configured on the server.',
+      });
+    }
+
     // Rate limit checks passed: Record this request
     rateLimit.history.push(now);
     rateLimit.cooldownUntil = now + 60 * 1000; // 60-second cooldown
 
-    // Demo mode is active unless explicitly disabled by ENABLE_DEMO_OTP === 'false'
-    const allowDemoOtp = process.env.ENABLE_DEMO_OTP !== 'false';
     const code = allowDemoOtp ? '1234' : Math.floor(1000 + Math.random() * 9000).toString();
 
     // Store OTP record
@@ -1089,6 +1111,16 @@ let server = null;
 
 export async function startServer() {
   const engine = (process.env.DATABASE_ENGINE || '').toLowerCase();
+  if (IS_PROD) {
+    if (engine === 'json') {
+      console.error('[FATAL DATABASE ERROR] In production (NODE_ENV=production), DATABASE_ENGINE=json is forbidden. Supabase PostgreSQL is required.');
+      process.exit(1);
+    }
+    if (!db.isPostgres || !db.getPool()) {
+      console.error('[FATAL DATABASE ERROR] In production (NODE_ENV=production), Supabase PostgreSQL DATABASE_URL must be configured. Refusing JSON fallback.');
+      process.exit(1);
+    }
+  }
   if (engine === 'supabase' || db.isPostgres) {
     console.log('[Database Engine] Initializing Supabase PostgreSQL connection & hydration...');
     try {

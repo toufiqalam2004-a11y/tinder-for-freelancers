@@ -17,7 +17,7 @@ import Card from '../components/Card';
 import Button from '../components/Button';
 import StatusBadge from '../components/StatusBadge';
 import StatusUpdateModal from '../components/StatusUpdateModal';
-import { getApplicationById, updateApplication, getJobById } from '../data/storage.js';
+import { getApplicationById, updateApplication, getJobById, syncApplicationsFromServer } from '../data/storage.js';
 import { APPLICATION_STATUS_CONFIG } from '../utils/constants';
 
 const ApplicationDetails = () => {
@@ -29,16 +29,26 @@ const ApplicationDetails = () => {
   const [isStatusModalOpen, setIsStatusModalOpen] = useState(false);
 
   useEffect(() => {
-    const app = getApplicationById(id);
-    if (!app) {
-      toast.error('Application not found');
-      navigate('/applications');
-      return;
-    }
-    setApplication(app);
-    if (app.jobId) {
-      setJob(getJobById(app.jobId));
-    }
+    let active = true;
+    const loadApp = async () => {
+      let app = getApplicationById(id);
+      if (!app) {
+        await syncApplicationsFromServer().catch(() => {});
+        app = getApplicationById(id);
+      }
+      if (!active) return;
+      if (!app) {
+        toast.error('Application not found');
+        navigate('/applications');
+        return;
+      }
+      setApplication(app);
+      if (app.jobId) {
+        setJob(getJobById(app.jobId));
+      }
+    };
+    loadApp();
+    return () => { active = false; };
   }, [id, navigate]);
 
   const handleStatusUpdate = (appId, newStatus, note) => {

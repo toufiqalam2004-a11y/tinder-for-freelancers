@@ -615,7 +615,10 @@ router.post('/jobs/:id/state', async (req, res) => {
   }
   const cleanJobId = sanitizeString(req.params.id, 120);
   const rawState = String(req.body?.state || '').trim().toLowerCase();
-  const allowedStates = ['feed', 'discovered', 'skipped', 'saved', 'applied', 'draft', 'viewed'];
+  const allowedStates = [
+    'feed', 'discovered', 'skipped', 'saved', 'applied', 'draft', 'viewed',
+    'replied', 'interview', 'shortlisted', 'negotiation', 'hired', 'accepted', 'rejected', 'closed',
+  ];
   if (!cleanJobId || !allowedStates.includes(rawState)) {
     return res.status(400).json({ success: false, error: 'Valid jobId and state are required.' });
   }
@@ -831,8 +834,8 @@ export const ALLOWED_APPLICATION_STATUSES = [
 ];
 
 export const ALLOWED_STATUS_TRANSITIONS = {
-  saved: ['saved', 'draft', 'applied', 'interview', 'accepted', 'rejected', 'closed'],
-  draft: ['draft', 'saved', 'applied', 'rejected', 'closed'],
+  saved: ['saved', 'draft', 'applied', 'viewed', 'replied', 'interview', 'shortlisted', 'negotiation', 'hired', 'accepted', 'rejected', 'closed'],
+  draft: ['draft', 'saved', 'applied', 'viewed', 'replied', 'interview', 'shortlisted', 'negotiation', 'hired', 'accepted', 'rejected', 'closed'],
   applied: ['applied', 'viewed', 'replied', 'interview', 'shortlisted', 'negotiation', 'hired', 'accepted', 'rejected', 'closed'],
   viewed: ['viewed', 'applied', 'replied', 'interview', 'shortlisted', 'negotiation', 'hired', 'accepted', 'rejected', 'closed'],
   replied: ['replied', 'viewed', 'interview', 'shortlisted', 'negotiation', 'hired', 'accepted', 'rejected', 'closed'],
@@ -1424,6 +1427,7 @@ router.post('/profile', async (req, res) => {
         ...(displayName && user.name !== displayName ? { name: displayName } : {}),
         email: cleanEmail,
         ...(cleanUsername ? { username: cleanUsername } : {}),
+        isNewUser: false,
         updatedAt: new Date().toISOString(),
       });
     }

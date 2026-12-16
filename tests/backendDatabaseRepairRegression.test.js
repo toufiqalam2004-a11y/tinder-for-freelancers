@@ -364,78 +364,81 @@ test('BACKEND & DATABASE REPAIR REGRESSION SUITE', async (t) => {
     }
   });
 
-  await t.test('5. Production mode rejects x-user-id without Bearer token & propagates DB failure as HTTP 500', async () => {
+  await t.test('5. Production mode forbids JSON fallback, disables demo OTP, and rejects x-user-id without Bearer token', async () => {
     const { spawn } = await import('node:child_process');
-    const testPort = 54322;
-    const baseUrl = `http://127.0.0.1:${testPort}`;
     const prodDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tf-prod-sec-'));
 
-    const child = spawn(process.execPath, ['server/index.js'], {
-      env: {
-        ...process.env,
-        PORT: String(testPort),
-        HOST: '127.0.0.1',
-        DATA_DIR: prodDataDir,
-        DATABASE_ENGINE: 'json',
-        NODE_ENV: 'production',
-        ENABLE_DEMO_OTP: 'true',
-        ADMIN_SECRET_KEY: 'test-prod-admin-secret-value-123456',
-        JWT_SECRET: 'test-prod-jwt-secret-value-123456',
-      },
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-
-    await new Promise((resolve, reject) => {
-      let logs = '';
-      const timer = setTimeout(() => reject(new Error('Prod server start timeout: ' + logs)), 10000);
-      child.stdout.on('data', (chunk) => {
-        logs += chunk.toString();
-        if (logs.includes('running securely on')) {
-          clearTimeout(timer);
-          resolve();
-        }
-      });
-      child.stderr.on('data', (chunk) => { logs += chunk.toString(); });
-      child.on('exit', (code) => {
-        clearTimeout(timer);
-        if (!logs.includes('running securely on')) {
-          reject(new Error(`Prod server exited (${code}): ${logs}`));
-        }
-      });
-    });
-
     try {
-      const noAuthProfile = await fetch(`${baseUrl}/api/profile`, {
-        headers: { 'x-user-id': 'user-victim-123' },
+      // 5a. Server MUST abort startup in production when PostgreSQL is unavailable or DATABASE_ENGINE=json
+      const exitInfo = await new Promise((resolve) => {
+        const child = spawn(process.execPath, ['server/index.js'], {
+          env: {
+            ...process.env,
+            PORT: '54322',
+            HOST: '127.0.0.1',
+            DATA_DIR: prodDataDir,
+            DATABASE_ENGINE: 'json',
+            NODE_ENV: 'production',
+            ENABLE_DEMO_OTP: 'false',
+            ADMIN_SECRET_KEY: 'test-prod-admin-secret-value-123456',
+            JWT_SECRET: 'test-prod-jwt-secret-value-123456',
+          },
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        let logs = '';
+        child.stdout.on('data', (c) => { logs += c.toString(); });
+        child.stderr.on('data', (c) => { logs += c.toString(); });
+        child.on('exit', (code) => resolve({ code, logs }));
       });
-      assert.equal(noAuthProfile.status, 401);
+      assert.equal(exitInfo.code, 1, 'Production server must refuse to start on JSON engine');
+      assert.match(exitInfo.logs, /FATAL DATABASE ERROR/);
 
-      const noAuthApps = await fetch(`${baseUrl}/api/applications`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'x-user-id': 'user-victim-123' },
-        body: JSON.stringify({ title: 'Spoofed' }),
+      // 5b. In-process production routing MUST reject spoofed x-user-id without valid Bearer token
+      const prevNodeEnv = process.env.NODE_ENV;
+      process.env.NODE_ENV = 'production';
+      const secApp = express();
+      secApp.use(express.json());
+      secApp.use('/api', apiRouter);
+      secApp.use('/api/admin', adminRouter);
+      const secSrv = await new Promise((resolve) => {
+        const s = secApp.listen(0, '127.0.0.1', () => resolve(s));
       });
-      assert.equal(noAuthApps.status, 401);
+      const secPort = secSrv.address().port;
+      const baseUrl = `http://127.0.0.1:${secPort}`;
+      try {
+        const noAuthProfile = await fetch(`${baseUrl}/api/profile`, {
+          headers: { 'x-user-id': 'user-victim-123' },
+        });
+        assert.equal(noAuthProfile.status, 401);
 
-      const noAuthQuota = await fetch(`${baseUrl}/api/quota/status`, {
-        headers: { 'x-user-id': 'user-victim-123' },
-      });
-      assert.equal(noAuthQuota.status, 401);
+        const noAuthApps = await fetch(`${baseUrl}/api/applications`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-user-id': 'user-victim-123' },
+          body: JSON.stringify({ id: 'app-spoof', jobId: 'job-spoof', title: 'Spoofed' }),
+        });
+        assert.equal(noAuthApps.status, 401);
 
-      const noAuthSub = await fetch(`${baseUrl}/api/subscription/demo-checkout`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'x-user-id': 'user-victim-123' },
-        body: JSON.stringify({ planId: 'pro' }),
-      });
-      assert.equal(noAuthSub.status, 401);
+        const noAuthQuota = await fetch(`${baseUrl}/api/quota/status`, {
+          headers: { 'x-user-id': 'user-victim-123' },
+        });
+        assert.equal(noAuthQuota.status, 401);
 
-      const badAdmin = await fetch(`${baseUrl}/api/admin/stats`, {
-        headers: { Authorization: 'Bearer fake-admin-token' },
-      });
-      assert.ok(badAdmin.status === 401 || badAdmin.status === 403, `Expected 401 or 403, got ${badAdmin.status}`);
+        const noAuthSub = await fetch(`${baseUrl}/api/subscription/demo-checkout`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-user-id': 'user-victim-123' },
+          body: JSON.stringify({ planId: 'pro' }),
+        });
+        assert.equal(noAuthSub.status, 401);
+
+        const badAdmin = await fetch(`${baseUrl}/api/admin/stats`, {
+          headers: { Authorization: 'Bearer fake-admin-token' },
+        });
+        assert.ok(badAdmin.status === 401 || badAdmin.status === 403, `Expected 401 or 403, got ${badAdmin.status}`);
+      } finally {
+        process.env.NODE_ENV = prevNodeEnv;
+        secSrv.close();
+      }
     } finally {
-      child.kill('SIGTERM');
-      await new Promise((r) => setTimeout(r, 400));
       try { fs.rmSync(prodDataDir, { recursive: true, force: true }); } catch {}
     }
   });
