@@ -95,7 +95,11 @@ const isAllowedOrigin = (origin) => {
   }
 
   // Exact match against any configured or known origin
-  if (configuredOrigins.includes(origin)) {
+  if (
+    origin === 'https://www.tinderforfreelancers.in' ||
+    origin === 'https://tinderforfreelancers.in' ||
+    configuredOrigins.includes(origin)
+  ) {
     return true;
   }
 
