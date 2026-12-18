@@ -26,6 +26,9 @@ export function AuthProvider({ children }) {
   const [localNumber, setLocalNumber] = useState(() => {
     return initialAuth.localNumber || '';
   });
+  const [authMode, setAuthMode] = useState(() => {
+    return initialAuth.authMode || 'login';
+  });
   const [verificationId, setVerificationId] = useState(null);
   const [authLoading, setAuthLoading] = useState(false);
   const [authError, setAuthError] = useState('');
@@ -93,10 +96,12 @@ export function AuthProvider({ children }) {
         const finalPhone = result.phone || validation.normalizedNumber;
         const finalCc = result.countryCode || validation.countryCode;
         const finalLocal = result.localNumber || validation.localNumber;
+        const modeUsed = details.mode || authMode || 'login';
 
         setPhone(finalPhone);
         setCountryCode(finalCc);
         setLocalNumber(finalLocal);
+        setAuthMode(modeUsed);
         setIsDemo(result.isDemo !== false);
         setDemoCode(result.demoCode || (result.isDemo !== false ? '1234' : ''));
         setVerificationId(result.verificationId || 'otp-session');
@@ -105,6 +110,7 @@ export function AuthProvider({ children }) {
           phone: finalPhone,
           countryCode: finalCc,
           localNumber: finalLocal,
+          authMode: modeUsed,
         });
       } else {
         setAuthError(result.error || 'Failed to send OTP.');
@@ -117,7 +123,7 @@ export function AuthProvider({ children }) {
     } finally {
       setAuthLoading(false);
     }
-  }, [countryCode]);
+  }, [countryCode, authMode]);
 
   const verifyOtp = useCallback(async (code, details = {}) => {
     setAuthLoading(true);
@@ -214,6 +220,7 @@ export function AuthProvider({ children }) {
         phone,
         countryCode,
         localNumber,
+        authMode,
         verificationId,
         authLoading,
         authError,

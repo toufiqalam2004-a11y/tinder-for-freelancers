@@ -1,3 +1,4 @@
+import { sendSmsOtp } from './services/smsOtp.js';
 import 'dotenv/config';
 import express from 'express';
 import cors from 'cors';
@@ -24,6 +25,7 @@ const app = express();
 const PORT = process.env.PORT || 5000;
 const HOST = process.env.HOST || '0.0.0.0';
 const IS_PROD = process.env.NODE_ENV === 'production';
+const demoOtpEnabled = !IS_PROD && !process.env.RENDER && process.env.ENABLE_DEMO_OTP !== 'false';
 
 // Security Check: Fail safely in production if ADMIN_SECRET_KEY is missing or using known default development value
 if (IS_PROD) {
@@ -316,7 +318,7 @@ class PersistentOtpStore {
           countryCode: persisted.countryCode || persisted.country_code || '+91',
           localNumber: persisted.localNumber || persisted.local_number || '',
           createdAt: persisted.createdAt ? new Date(persisted.createdAt).getTime() : Date.now(),
-          expiresAt: persisted.expiresAt ? new Date(persisted.expiresAt).getTime() : Date.now() + 10 * 60 * 1000,
+          expiresAt: Date.parse(persisted.expiresAt || persisted.expires_at),
           attempts: persisted.attempts || 0,
           isDemo: Boolean(persisted.isDemo || persisted.is_demo),
         };
@@ -509,7 +511,11 @@ async function verifyCaptchaToken(token, req) {
   }
 
   const turnstileSecret = process.env.TURNSTILE_SECRET_KEY;
-  if (turnstileSecret && IS_PROD) {
+  if ((IS_PROD || process.env.RENDER) && process.env.TWILIO_ACCOUNT_SID && !turnstileSecret?.trim()) {
+    return { success: false, status: 503, code: 'CAPTCHA_NOT_CONFIGURED',
+      error: 'Phone sign-in is unavailable until security verification is configured.' };
+  }
+  if (turnstileSecret && (IS_PROD || process.env.RENDER)) {
     if (!token) {
       return {
         success: false,
@@ -596,7 +602,7 @@ app.post('/api/auth/send-otp', authLimiter, async (req, res) => {
     // 1. CAPTCHA Verification (MUST happen before OTP generation, sending, and rate-limiting)
     const captchaResult = await verifyCaptchaToken(captchaToken, req);
     if (!captchaResult.success) {
-      return res.status(400).json({
+      return res.status(captchaResult.status || 400).json({
         success: false,
         code: captchaResult.code || 'CAPTCHA_FAILED',
         error: captchaResult.error || 'Please complete the CAPTCHA.',
@@ -660,13 +666,29 @@ app.post('/api/auth/send-otp', authLimiter, async (req, res) => {
       });
     }
 
-    // Rate limit checks passed: Record this request
+    // Demo OTP is strictly disabled in production (IS_PROD === true).
+    const allowDemoOtp = demoOtpEnabled;
+    // Reserve the cooldown before awaiting the provider to prevent duplicate sends.
     rateLimit.history.push(now);
-    rateLimit.cooldownUntil = now + 60 * 1000; // 60-second cooldown
-
-    // Demo mode is active unless explicitly disabled by ENABLE_DEMO_OTP === 'false'
-    const allowDemoOtp = process.env.ENABLE_DEMO_OTP !== 'false';
-    const code = allowDemoOtp ? '1234' : Math.floor(1000 + Math.random() * 9000).toString();
+    rateLimit.cooldownUntil = now + 60000;
+    let code;
+    try {
+      code = allowDemoOtp ? '1234' : await sendSmsOtp(sanitizedPhone);
+    } catch (error) {
+      console.error('[OTP] SMS submission failed', error.name);
+      return res.status(502).json({
+        success: false, code: 'SMS_DELIVERY_FAILED', remainingSeconds: 60,
+        error: 'SMS delivery failed. Please try again in one minute.',
+      });
+    }
+    if (!code) {
+      rateLimit.history.pop();
+      rateLimit.cooldownUntil = 0;
+      return res.status(503).json({
+        success: false, code: 'SMS_PROVIDER_NOT_CONFIGURED',
+        error: 'Phone sign-in is unavailable because SMS delivery is not configured.',
+      });
+    }
 
     // Store OTP record
     otpStore.set(sanitizedPhone, {
@@ -718,7 +740,7 @@ app.post('/api/auth/verify-otp', authLimiter, (req, res) => {
     const now = Date.now() + (IS_PROD ? 0 : Number(req.headers['x-test-clock-skew'] || 0));
 
     // Case 1: No OTP request was made for this phone
-    if (!record) {
+    if (!record || (record.isDemo && !demoOtpEnabled)) {
       return res.status(400).json({
         success: false,
         error: 'No active OTP request found for this phone number. Please request an OTP first.',
@@ -726,7 +748,7 @@ app.post('/api/auth/verify-otp', authLimiter, (req, res) => {
     }
 
     // Case 2: OTP has expired (> 10 minutes)
-    if (now > record.expiresAt) {
+    if (!Number.isFinite(record.expiresAt) || now >= record.expiresAt) {
       otpStore.delete(sanitizedPhone);
       return res.status(400).json({
         success: false,
@@ -754,6 +776,7 @@ app.post('/api/auth/verify-otp', authLimiter, (req, res) => {
           error: 'Too many failed attempts. This OTP has been invalidated. Please request a new code.',
         });
       }
+      otpStore.set(sanitizedPhone, record);
       const remaining = 5 - record.attempts;
       return res.status(400).json({
         success: false,

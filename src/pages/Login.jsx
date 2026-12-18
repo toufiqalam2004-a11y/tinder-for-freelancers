@@ -123,6 +123,9 @@ export default function Login({ initialMode }) {
     if (result && result.success) {
       navigate('/verify-otp');
     } else if (result) {
+      // Turnstile tokens are single-use even if SMS delivery fails.
+      setCaptchaToken('');
+      setCaptchaResetTrigger((prev) => prev + 1);
       if (result.code === 'ACCOUNT_NOT_FOUND') {
         setAccountNotice({
           type: 'not_found',
@@ -135,8 +138,6 @@ export default function Login({ initialMode }) {
         });
       } else if (result.code === 'CAPTCHA_REQUIRED' || result.code === 'CAPTCHA_FAILED') {
         setError(result.error || 'Please complete the CAPTCHA.');
-        setCaptchaToken('');
-        setCaptchaResetTrigger((prev) => prev + 1);
       } else {
         setError(result.error || 'Failed to send OTP.');
       }

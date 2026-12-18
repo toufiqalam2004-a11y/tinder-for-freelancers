@@ -96,14 +96,17 @@ export const apiClient = {
         return {
           success: false,
           code: data.code,
-          error: data.error || (res.status === 429 ? 'Too many OTP requests. Please wait a moment.' : 'Unable to send OTP. Please try again.'),
+          error: data.error || (res.status === 429 ? 'Too many OTP requests. Please wait a moment.' : 'OTP service unavailable (HTTP ' + res.status + '). Please try again.'),
           remainingSeconds: data.remainingSeconds,
           status: res.status,
         };
       }
+      if (typeof data?.success !== 'boolean') {
+        return { success: false, error: 'Invalid OTP service response. Check the API URL.' };
+      }
       return data;
     } catch (err) {
-      return { success: false, error: 'Unable to send OTP. Please try again.' };
+      return { success: false, error: 'Cannot reach the OTP service. Check your connection and try again.' };
     }
   },
 

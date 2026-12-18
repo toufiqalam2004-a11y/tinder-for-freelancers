@@ -3,17 +3,20 @@ import { useNavigate } from 'react-router-dom';
 import { motion, AnimatePresence, useReducedMotion } from 'framer-motion';
 import { ShieldCheck, ArrowLeft, CheckCircle2, AlertCircle } from 'lucide-react';
 import Button from '../components/Button';
+import CaptchaWidget from '../components/CaptchaWidget';
 import { useAuth } from '../contexts/AuthContext';
 
 const OTP_LENGTH = 4;
 
 const OTPVerification = () => {
   const navigate = useNavigate();
-  const { phone, countryCode, localNumber, verifyOtp, sendOtp, authLoading, authError, DEMO_OTP, isDemo } = useAuth();
+  const { phone, countryCode, localNumber, authMode, verifyOtp, sendOtp, authLoading, authError, DEMO_OTP, isDemo } = useAuth();
 
   const [otp, setOtp] = useState(Array(OTP_LENGTH).fill(''));
   const [resendTimer, setResendTimer] = useState(60);
   const [canResend, setCanResend] = useState(false);
+  const [captchaKey, setCaptchaKey] = useState(0);
+  const [resendCaptchaToken, setResendCaptchaToken] = useState('');
   const [isVerifyingState, setIsVerifyingState] = useState(false);
   const [isSuccessState, setIsSuccessState] = useState(false);
   const [localError, setLocalError] = useState('');
@@ -151,17 +154,28 @@ const OTPVerification = () => {
   };
 
   const handleResend = async () => {
-    if (!canResend) return;
-    setCanResend(false);
-    setResendTimer(60);
-    setOtp(Array(OTP_LENGTH).fill(''));
-    setLocalError('');
-    setIsSuccessState(false);
-    setIsVerifyingState(false);
-    const result = await sendOtp(phone, { countryCode, localNumber });
-    if (result && !result.success && result.remainingSeconds) {
-      setResendTimer(result.remainingSeconds);
+    if (!canResend || authLoading || isVerifyingState || isSuccessState) return;
+    if (!resendCaptchaToken) {
+      setLocalError('Please complete the CAPTCHA to resend OTP.');
+      return;
     }
+    setLocalError('');
+    const result = await sendOtp(phone, {
+      countryCode, localNumber, mode: authMode, captchaToken: resendCaptchaToken,
+    });
+    setResendCaptchaToken('');
+    setCaptchaKey((key) => key + 1);
+    if (!result?.success) {
+      setLocalError(result?.error || 'Unable to resend OTP.');
+      if (result?.remainingSeconds > 0) {
+        setCanResend(false);
+        setResendTimer(result.remainingSeconds);
+      }
+      return;
+    }
+    setCanResend(false);
+    setResendTimer(result.cooldownSeconds || 60);
+    setOtp(Array(OTP_LENGTH).fill(''));
     inputRefs.current[0]?.focus();
   };
 
@@ -322,7 +336,7 @@ const OTPVerification = () => {
                     onChange={(e) => handleChange(index, e.target.value)}
                     onKeyDown={(e) => handleKeyDown(index, e)}
                     onPaste={index === 0 ? handlePaste : undefined}
-                    disabled={isVerifyingState || isSuccessState}
+                    disabled={authLoading || isShaking || isVerifyingState || isSuccessState}
                     style={{
                       width: 'clamp(44px, 11vw, 56px)',
                       height: 'clamp(52px, 13vw, 64px)',
@@ -374,14 +388,14 @@ const OTPVerification = () => {
             </motion.p>
           )}
 
-          {(localError || authError) && !isVerifyingState && !isSuccessState && (
+          {(localError) && !isVerifyingState && !isSuccessState && (
             <motion.p
               initial={{ opacity: 0, y: -4 }}
               animate={{ opacity: 1, y: 0 }}
               className="text-xs font-medium text-rose-400 flex items-center justify-center gap-1"
             >
               <AlertCircle size={14} />
-              {localError || authError}
+              {localError}
             </motion.p>
           )}
         </div>
@@ -393,18 +407,29 @@ const OTPVerification = () => {
             fullWidth
             loading={authLoading || isVerifyingState}
             onClick={() => handleVerify()}
-            disabled={!isComplete || isVerifyingState || isSuccessState}
+            disabled={authLoading || isShaking || !isComplete || isVerifyingState || isSuccessState}
           >
             {isSuccessState ? 'Verified!' : 'Verify OTP'}
           </Button>
         </div>
 
         {/* Resend OTP */}
-        <div className="mt-5 text-center">
+        <div className="mt-5 text-center w-full">
+          {canResend && (
+            <div className="mb-3">
+              <CaptchaWidget key={captchaKey}
+                onVerify={(tok) => {
+                  setResendCaptchaToken(tok);
+                  setLocalError('');
+                }}
+                onExpire={() => setResendCaptchaToken('')}
+              />
+            </div>
+          )}
           {canResend ? (
             <button
               onClick={handleResend}
-              disabled={isVerifyingState || isSuccessState}
+              disabled={authLoading || isShaking || isVerifyingState || isSuccessState}
               className="text-primary-light text-sm font-medium hover:underline transition-colors disabled:opacity-50"
             >
               Resend OTP

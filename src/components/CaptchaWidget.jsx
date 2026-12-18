@@ -6,6 +6,11 @@ export default function CaptchaWidget({ onVerify, onExpire, resetTrigger }) {
   const containerRef = useRef(null);
   const widgetIdRef = useRef(null);
 
+  const callbacks = useRef({ onVerify, onExpire });
+  useEffect(() => {
+    callbacks.current = { onVerify, onExpire };
+  }, [onVerify, onExpire]);
+
   // Local human verification state for local development when no siteKey is provided
   const [isVerifying, setIsVerifying] = useState(false);
   const [isVerified, setIsVerified] = useState(false);
@@ -36,13 +41,13 @@ export default function CaptchaWidget({ onVerify, onExpire, resetTrigger }) {
             sitekey: siteKey,
             theme: 'dark',
             callback: (token) => {
-              if (isMounted) onVerify(token);
+              if (isMounted) callbacks.current.onVerify(token);
             },
             'expired-callback': () => {
-              if (isMounted && onExpire) onExpire();
+              if (isMounted) callbacks.current.onExpire?.();
             },
             'error-callback': () => {
-              if (isMounted && onExpire) onExpire();
+              if (isMounted) callbacks.current.onExpire?.();
             },
           });
         } catch (e) {
@@ -80,7 +85,7 @@ export default function CaptchaWidget({ onVerify, onExpire, resetTrigger }) {
         }
       }
     };
-  }, [siteKey, onVerify, onExpire]);
+  }, [siteKey]);
 
   // If Cloudflare Turnstile site key is configured, use it
   if (siteKey) {
