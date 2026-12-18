@@ -1,3 +1,4 @@
+import { randomUUID, randomBytes } from 'node:crypto';
 import { sendSmsOtp } from './services/smsOtp.js';
 import 'dotenv/config';
 import express from 'express';
@@ -484,14 +485,15 @@ export function findUserByPhone(phone) {
   if (!phone) return null;
   const validation = parseAndValidatePhoneRequest({ phone });
   const targetPhone = validation.isValid ? validation.normalizedNumber : String(phone).trim();
-  const targetLocal = validation.isValid ? validation.localNumber : targetPhone.replace(/\D/g, '').slice(-10);
-  const targetCc = validation.isValid ? validation.countryCode : '+91';
-
-  return db.users.findOne((u) => {
-    if (u.phone === targetPhone || u.phone === phone) return true;
-    if (targetLocal && u.localNumber === targetLocal && (u.countryCode || '+91') === targetCc) return true;
-    if (targetLocal && String(u.phone).endsWith(targetLocal) && targetLocal.length === 10) return true;
-    return false;
+  if (!validation.isValid) return null;
+  return db.users.findOne((user) => {
+    const stored = String(user.phone || '').trim();
+    // A full international number takes precedence over legacy split fields.
+    if (stored.startsWith('+') || stored.length > 10) {
+      return stored === targetPhone || stored === targetPhone.slice(1);
+    }
+    return (user.countryCode || '+91') === validation.countryCode &&
+      (stored || user.localNumber) === validation.localNumber;
   });
 }
 
@@ -792,7 +794,7 @@ app.post('/api/auth/verify-otp', authLimiter, (req, res) => {
     const isBrandNewUser = !user;
     if (!user) {
       user = {
-        id: `user-${Date.now()}`,
+        id: `user-${randomUUID()}`,
         phone: sanitizedPhone,
         countryCode: validation.countryCode,
         localNumber: validation.localNumber,
@@ -866,7 +868,7 @@ app.post('/api/auth/verify-otp', authLimiter, (req, res) => {
     }
 
     // Create session with 7-day expiration
-    const token = `tf-sess-${Date.now()}-${Math.random().toString(36).substring(2, 10)}`;
+    const token = 'tf-sess-' + randomBytes(32).toString('hex');
     activeSessions.set(token, {
       userId: user.id,
       phone: sanitizedPhone,
@@ -941,6 +943,9 @@ app.set('clearOtpState', (phones = []) => {
 app.use('/api/admin', adminRouter);
 
 // 7. Mount API router
+if (IS_PROD || process.env.RENDER) {
+  app.use(['/api/profile', '/api/subscription'], authenticateToken);
+}
 app.use('/api', apiRouter);
 
 
@@ -981,7 +986,7 @@ app.post('/api/data/migrate', (req, res) => {
 app.get(['/app-release.apk', '/api/download/apk'], (req, res) => {
   const publicApk = path.join(__dirname, '../public/app-release.apk');
   const distApk = path.join(__dirname, '../dist/app-release.apk');
-  const apkPath = fs.existsSync(publicApk) ? publicApk : (fs.existsSync(distApk) ? distApk : null);
+  const apkPath = [publicApk, distApk].find(file => fs.existsSync(file) && fs.statSync(file).size > 1024);
 
   if (!apkPath) {
     return res.status(404).json({
@@ -992,7 +997,7 @@ app.get(['/app-release.apk', '/api/download/apk'], (req, res) => {
 
   res.setHeader('Content-Type', 'application/vnd.android.package-archive');
   res.setHeader('Content-Disposition', 'attachment; filename="app-release.apk"');
-  res.download(apkPath, 'app-release.apk');
+  res.download(path.basename(apkPath), 'app-release.apk', { root: path.dirname(apkPath) });
 });
 
 // Static Frontend Serving for Production (Unified Deployment)
@@ -1072,7 +1077,7 @@ export async function startServer() {
   return server;
 }
 
-startServer();
+export const started = startServer();
 
 // Periodic server-side application cleanup (runs every 6 hours)
 const cleanupInterval = setInterval(() => {

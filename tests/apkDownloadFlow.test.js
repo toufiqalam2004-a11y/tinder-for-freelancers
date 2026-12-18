@@ -23,40 +23,52 @@ test('LANDING PAGE CTA FLOW & APK DOWNLOAD SUITE', async (t) => {
     assert.ok(APK_CONFIG.version, 'Version must be defined');
   });
 
-  // Test 2: Physical APK File exists in public/ directory
-  await t.test('Test 2: Physical APK file exists in public/ directory', () => {
-    const publicApkPath = path.join(__dirname, '../public/app-release.apk');
-    assert.ok(fs.existsSync(publicApkPath), 'public/app-release.apk must exist on disk');
-    const stats = fs.statSync(publicApkPath);
-    assert.ok(stats.size > 0, 'APK file size must be greater than 0 bytes');
-  });
+  if (!APK_CONFIG.available) {
+    await t.test('Unreleased builds never offer a placeholder download', async () => {
+      const publicFile = path.join(__dirname, '../public/app-release.apk');
+      assert.equal(fs.existsSync(publicFile), false, 'Do not publish an unreleased package as a static asset');
+      for (const url of ['/app-release.apk', '/api/download/apk']) {
+        const res = await fetchRes(BASE_URL + url);
+        assert.strictEqual(res.status, 404);
+        assert.strictEqual((await res.json()).success, false);
+      }
+    });
+  } else {
+    // Test 2: Physical APK File exists in public/ directory
+    await t.test('Test 2: Physical APK file exists in public/ directory', () => {
+      const publicApkPath = path.join(__dirname, '../public/app-release.apk');
+      assert.ok(fs.existsSync(publicApkPath), 'public/app-release.apk must exist on disk');
+      const stats = fs.statSync(publicApkPath);
+      assert.ok(stats.size > 1024, 'APK file size must be greater than 0 bytes');
+    });
 
-  // Test 3: Backend /app-release.apk download endpoint works with Android MIME headers
-  await t.test('Test 3: /app-release.apk returns 200 with Android package MIME and attachment disposition', async () => {
-    const res = await fetchRes(`${BASE_URL}/app-release.apk`);
-    assert.strictEqual(res.status, 200);
-    const contentType = res.headers.get('content-type');
-    assert.ok(
-      contentType && contentType.includes('application/vnd.android.package-archive'),
-      'Content-Type must be application/vnd.android.package-archive'
-    );
-    const contentDisposition = res.headers.get('content-disposition');
-    assert.ok(
-      contentDisposition && contentDisposition.includes('filename="app-release.apk"'),
-      'Content-Disposition must specify filename="app-release.apk"'
-    );
-  });
+    // Test 3: Backend /app-release.apk download endpoint works with Android MIME headers
+    await t.test('Test 3: /app-release.apk returns 200 with Android package MIME and attachment disposition', async () => {
+      const res = await fetchRes(`${BASE_URL}/app-release.apk`);
+      assert.strictEqual(res.status, 200);
+      const contentType = res.headers.get('content-type');
+      assert.ok(
+        contentType && contentType.includes('application/vnd.android.package-archive'),
+        'Content-Type must be application/vnd.android.package-archive'
+      );
+      const contentDisposition = res.headers.get('content-disposition');
+      assert.ok(
+        contentDisposition && contentDisposition.includes('filename="app-release.apk"'),
+        'Content-Disposition must specify filename="app-release.apk"'
+      );
+    });
 
-  // Test 4: Dedicated /api/download/apk alias also works
-  await t.test('Test 4: /api/download/apk alias works identically', async () => {
-    const res = await fetchRes(`${BASE_URL}/api/download/apk`);
-    assert.strictEqual(res.status, 200);
-    const contentType = res.headers.get('content-type');
-    assert.ok(
-      contentType && contentType.includes('application/vnd.android.package-archive'),
-      'Content-Type must be application/vnd.android.package-archive'
-    );
-  });
+    // Test 4: Dedicated /api/download/apk alias also works
+    await t.test('Test 4: /api/download/apk alias works identically', async () => {
+      const res = await fetchRes(`${BASE_URL}/api/download/apk`);
+      assert.strictEqual(res.status, 200);
+      const contentType = res.headers.get('content-type');
+      assert.ok(
+        contentType && contentType.includes('application/vnd.android.package-archive'),
+        'Content-Type must be application/vnd.android.package-archive'
+      );
+    });
+  }
 
   // Test 5: Landing.jsx contains both buttons and visual download states
   await t.test('Test 5: Landing.jsx contains Start Demo, Download Android App, Downloading…, Download Started ✓', () => {

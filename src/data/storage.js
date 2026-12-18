@@ -75,7 +75,7 @@ export function getUser(userId = null) {
 
 export function saveUser(user) {
   if (user) {
-    const uid = user.phone || user.id || getCurrentUserId();
+    const uid = user.userId || user.id || user.phone || getCurrentUserId();
     // Do NOT persist avatarUrl or photoUrl to localStorage
     const { avatarUrl, photoUrl, ...persistentData } = user;
     if (uid && uid !== 'user-default') {

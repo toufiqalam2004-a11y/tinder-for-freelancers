@@ -32,6 +32,9 @@ export function isRealUser(user) {
 }
 
 export function cleanAllTestFixtures() {
+  if (process.env.NODE_ENV !== 'test' || !process.env.DATA_DIR || process.env.DATABASE_ENGINE !== 'json') {
+    throw new Error('Fixture cleanup requires an isolated JSON test database. Run npm test.');
+  }
   console.log('--- Cleaning test fixtures from database ---');
 
   // 1. Clean Users: Keep only legitimate users

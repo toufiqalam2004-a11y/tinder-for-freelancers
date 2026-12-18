@@ -1,4 +1,4 @@
-import { createContext, useContext, useState, useCallback, useMemo, useEffect } from 'react';
+import { createContext, useContext, useState, useCallback, useMemo, useEffect, useRef } from 'react';
 import { getUser, saveUser as persistUser, getCurrentUserId } from '../data/storage.js';
 import { createUser } from '../data/models.js';
 import { getApiUrl } from '../config/apiConfig.js';
@@ -14,14 +14,19 @@ export function ProfileProvider({ children }) {
     return uid && uid !== 'user-default' ? getUser(uid) : null;
   });
 
+  const [profileLoading, setProfileLoading] = useState(true);
+  const revision = useRef(0);
   const loadProfile = useCallback(async () => {
+    const request = ++revision.current;
     const currentUid = getCurrentUserId();
     if (!currentUid || currentUid === 'user-default') {
       setProfile(null);
+      setProfileLoading(false);
       return;
     }
     const local = getUser(currentUid);
     setProfile(local || null);
+    setProfileLoading(!local);
 
     // Live sync with backend
     try {
@@ -36,9 +41,10 @@ export function ProfileProvider({ children }) {
       }
       if (currentUid) headers['x-user-id'] = currentUid;
 
-      const res = await fetch(getApiUrl('/profile'), { headers });
+      const res = await fetch(getApiUrl('/profile'), { headers, signal: AbortSignal.timeout(10000) });
       if (res.ok) {
         const data = await res.json();
+        if (request !== revision.current || currentUid !== getCurrentUserId()) return;
         if (data.profile) {
           setProfile(data.profile);
           persistUser(data.profile);
@@ -46,7 +52,11 @@ export function ProfileProvider({ children }) {
           setProfile(null);
         }
       }
-    } catch {}
+    } catch {
+      // Preserve the current account’s cached profile when offline.
+    } finally {
+      if (request === revision.current) setProfileLoading(false);
+    }
   }, []);
 
   useEffect(() => {
@@ -59,15 +69,15 @@ export function ProfileProvider({ children }) {
 
   const saveProfile = useCallback((data) => {
     const currentUid = getCurrentUserId();
-    const current = getUser(currentUid) || profile || {};
+    const request = ++revision.current;
+    const current = getUser(currentUid) || {};
     const user = createUser({
       ...current,
       ...data,
       id: current.id || (currentUid !== 'user-default' ? currentUid : undefined),
       updatedAt: new Date().toISOString(),
     });
-    setProfile(user);
-    persistUser(user);
+
 
     // Sync profile live with backend database
     try {
@@ -80,7 +90,7 @@ export function ProfileProvider({ children }) {
           if (auth.userId) headers['x-user-id'] = auth.userId;
         }
       }
-      const effectiveId = user.id || currentUid;
+      const effectiveId = currentUid;
       if (effectiveId && effectiveId !== 'user-default') headers['x-user-id'] = effectiveId;
 
       return fetch(getApiUrl('/profile'), {
@@ -90,31 +100,29 @@ export function ProfileProvider({ children }) {
       })
         .then(async (res) => {
           const result = await res.json().catch(() => ({}));
-          if (!res.ok) {
+          if (currentUid !== getCurrentUserId() || request !== revision.current) throw new Error('Profile session changed.');
+          if (!res.ok || !result.success || !result.profile) {
             const err = new Error(result.error || 'Failed to save profile');
             err.status = res.status;
             err.code = result.code;
             err.suggestions = result.suggestions;
             throw err;
           }
-          if (result && result.profile) {
-            setProfile(result.profile);
-            persistUser(result.profile);
-            return result.profile;
-          }
-          return user;
+          setProfile(result.profile);
+          persistUser(result.profile);
+          return result.profile;
         });
     } catch (err) {
       return Promise.reject(err);
     }
-  }, [profile]);
+  }, []);
 
   const isProfileComplete = useMemo(() => {
     return checkProfileCompletion(profile);
   }, [profile]);
 
   return (
-    <ProfileContext.Provider value={{ profile, saveProfile, isProfileComplete, reloadProfile: loadProfile }}>
+    <ProfileContext.Provider value={{ profile, profileLoading, saveProfile, isProfileComplete, reloadProfile: loadProfile }}>
       {children}
     </ProfileContext.Provider>
   );

@@ -5,6 +5,7 @@
  * Simply update the `url` property below.
  */
 export const APK_CONFIG = {
+  available: false,
   fileName: 'app-release.apk',
   url: '/app-release.apk',
   version: '1.0.0',

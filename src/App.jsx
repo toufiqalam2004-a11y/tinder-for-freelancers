@@ -45,7 +45,7 @@ export function getAppSubdomain() {
 
 function AppContent() {
   const { isAuthenticated } = useAuth();
-  const { isProfileComplete } = useProfile();
+  const { isProfileComplete, profileLoading } = useProfile();
   const location = useLocation();
   const subdomain = getAppSubdomain();
 
@@ -66,6 +66,10 @@ function AppContent() {
 
   const bottomNavPaths = ['/jobs', '/autopilot', '/sources', '/applications', '/profile'];
   const showBottomNav = !isAdmin && bottomNavPaths.includes(location.pathname);
+
+  if (isAuthenticated && profileLoading && !isAdmin && location.pathname !== '/verify-otp') {
+    return <div role="status" className="p-8 text-center">Loading profile…</div>;
+  }
 
   // Dynamic root resolution based on subdomain
   const renderRoot = () => {

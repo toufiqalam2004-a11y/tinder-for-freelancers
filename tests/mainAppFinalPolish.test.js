@@ -434,7 +434,7 @@ async function runAllTests() {
   console.log('\n--- 6. JOB FEED OPPORTUNITIES & USER-SCOPED STATUS ---');
 
   test('data/jobs.json contains 10 valid, diverse opportunities across built-in sources', () => {
-    const jobsFilePath = path.resolve('data/jobs.json');
+    const jobsFilePath = path.resolve(process.env.DATA_DIR || 'data', 'jobs.json');
     const jobs = JSON.parse(fs.readFileSync(jobsFilePath, 'utf8'));
 
     assert.strictEqual(jobs.length, 10, 'Feed contains exactly 10 opportunities');

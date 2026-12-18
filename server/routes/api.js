@@ -66,6 +66,11 @@ function extractUser(req, res, next) {
 
 router.use(extractUser);
 
+function testClockSkew(req, fallback = 0) {
+  if (process.env.NODE_ENV !== 'test') return 0;
+  return Number(req.headers['x-test-clock-skew'] || fallback || 0);
+}
+
 // Built-in AI Agent Pipeline Sources (Developer/Admin Configured)
 export const SERVER_BUILTIN_SOURCES = [
   {
@@ -569,17 +574,8 @@ router.post('/applications', (req, res) => {
 
     const phone = req.user?.phone || req.headers['x-phone'];
     let sub = db.subscriptions.findOne((s) => s.userId === effectiveUserId || (phone && s.phone === phone));
-    const clientPlan = req.body.plan || req.body.subscription?.plan;
-    if (clientPlan && isProPlan(clientPlan)) {
-      if (!sub) {
-        sub = { id: `sub-${effectiveUserId}`, userId: effectiveUserId, phone, plan: 'pro', status: 'active', createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() };
-        db.subscriptions.insert(sub);
-      } else if (!isProPlan(sub.plan)) {
-        sub = db.subscriptions.update(sub.id, { plan: 'pro', updatedAt: new Date().toISOString() });
-      }
-    }
-    const activePlan = sub ? normalizePlan(sub.plan) : (clientPlan ? normalizePlan(clientPlan) : 'free');
-    const clockSkew = Number(req.headers['x-test-clock-skew'] || 0);
+    const activePlan = sub ? normalizePlan(sub.plan) : 'free';
+    const clockSkew = testClockSkew(req);
 
     const balances = getAvailableApplications(effectiveUserId, activePlan, { clockSkew });
     if (balances.availableApplications <= 0) {
@@ -1011,7 +1007,7 @@ router.post('/profile', (req, res) => {
     cleanUsername = existingProfile.username;
   }
 
-  const profileId = existingProfile?.id || profile.id || `prof-${effectiveUserId || Date.now()}`;
+  const profileId = existingProfile?.id || effectiveUserId || `prof-${Date.now()}`;
 
   // Deduplicate and automatically assign unique numbered display name if name is provided
   let displayName = profile.name;
@@ -1023,7 +1019,9 @@ router.post('/profile', (req, res) => {
   }
 
   const profileToSave = {
+    ...existingProfile,
     ...profile,
+    ...(req.user ? { phone: req.user.phone } : {}),
     email: cleanEmail,
     ...(cleanUsername ? { username: cleanUsername } : {}),
     ...(displayName ? { name: displayName } : {}),
@@ -1052,8 +1050,8 @@ router.post('/profile', (req, res) => {
 
 // 10. GET /api/subscription - Get canonical user subscription
 router.get('/subscription', (req, res) => {
-  const userId = req.query.userId || req.headers['x-user-id'] || req.userId || 'user-default';
-  const phone = req.query.phone || req.headers['x-phone'] || req.user?.phone;
+  const userId = req.user?.id || req.query.userId || req.headers['x-user-id'] || req.userId || 'user-default';
+  const phone = req.user ? req.user.phone : req.query.phone || req.headers['x-phone'];
   let sub = db.subscriptions.findOne((s) => s.userId === userId || (phone && s.phone === phone) || (req.user?.phone && s.phone === req.user.phone));
 
   if (!sub && userId === 'user-default') {
@@ -1121,8 +1119,8 @@ router.get('/subscription', (req, res) => {
 
 // 11. POST /api/subscription - Persist / Update Subscription Tier
 router.post('/subscription', (req, res) => {
-  const userId = req.body.userId || req.headers['x-user-id'] || req.userId || 'user-default';
-  const phone = req.body.phone || req.headers['x-phone'] || req.user?.phone || req.body.subscription?.phone;
+  const userId = req.user?.id || req.body.userId || req.headers['x-user-id'] || req.userId || 'user-default';
+  const phone = req.user ? req.user.phone : req.body.phone || req.headers['x-phone'] || req.body.subscription?.phone;
   const rawPlan = req.body.plan || req.body.subscription?.plan || req.body.planId || 'free';
   const cleanPlan = normalizePlan(rawPlan);
   const canonicalPlan = toCanonicalPlan(cleanPlan);
@@ -1965,7 +1963,7 @@ router.post('/outreach/quick-apply', async (req, res) => {
   }
 
   // 3. Rolling 8-hour Quota Check
-  const clockSkew = Number(req.headers['x-test-clock-skew'] || 0);
+  const clockSkew = testClockSkew(req);
   const appBalances = getAvailableApplications(userId, activePlan, { clockSkew });
   if (appBalances.availableApplications <= 0) {
     return res.status(429).json({
@@ -2308,7 +2306,7 @@ router.get('/quota/status', (req, res) => {
 
   let sub = db.subscriptions.findOne((s) => s.userId === effectiveUserId || (user?.phone && s.phone === user.phone));
   const plan = normalizePlan(sub?.plan || 'free');
-  const clockSkew = Number(req.headers['x-test-clock-skew'] || 0);
+  const clockSkew = testClockSkew(req);
 
   const balances = getAvailableApplications(effectiveUserId, plan, { clockSkew });
   res.json({
@@ -2322,7 +2320,7 @@ router.get('/quota/status', (req, res) => {
 router.post('/rewards/streak-check', (req, res) => {
   const userId = req.userId || req.headers['x-user-id'] || req.body.userId || 'user-default';
   const timezone = req.headers['x-timezone'] || req.body?.timezone || 'UTC';
-  const clockSkew = Number(req.headers['x-test-clock-skew'] || req.body?.clockSkew || 0);
+  const clockSkew = testClockSkew(req, req.body?.clockSkew);
 
   const result = processLoginStreak(userId, { timezone, clockSkew });
   res.json(result);
@@ -2344,7 +2342,7 @@ router.get('/rewards/status', (req, res) => {
   const clientDate = req.query.date ? String(req.query.date).slice(0, 10) : new Date().toISOString().slice(0, 10);
   const claimedToday = reward.lastDailyLoginRewardDate === clientDate;
 
-  const clockSkew = Number(req.headers['x-test-clock-skew'] || 0);
+  const clockSkew = testClockSkew(req);
   const appBalances = getAvailableApplications(effectiveUserId, plan, { clockSkew });
 
   res.json({

@@ -212,7 +212,7 @@ const ProfileSetup = () => {
     return /^https?:\/\/.+\..+/i.test(url.trim());
   };
 
-  const checkUsernameAvailability = async (uname) => {
+  const checkUsernameAvailability = async (uname, signal) => {
     if (!uname || !uname.trim()) {
       setUsernameStatus('idle');
       setUsernameMessage('');
@@ -247,10 +247,12 @@ const ProfileSetup = () => {
 
       const checkUrl = getApiUrl(`/profile/check-username?username=${encodeURIComponent(clean)}`);
       const res = await fetch(checkUrl, {
-        headers: authHeader,
+        headers: authHeader, signal,
       });
       const data = await res.json();
 
+      if (signal.aborted) return;
+      if (!res.ok || typeof data.available !== 'boolean') throw new Error('Username lookup failed');
       if (data.available) {
         setUsernameStatus('available');
         setUsernameMessage('✓ Username available');
@@ -261,8 +263,9 @@ const ProfileSetup = () => {
         setUsernameSuggestions(data.suggestions || []);
       }
     } catch {
-      setUsernameStatus('idle');
-      setUsernameMessage('');
+      if (signal.aborted) return;
+      setUsernameStatus('error');
+      setUsernameMessage('Could not check availability. We will check again when you save.');
     }
   };
 
@@ -278,16 +281,18 @@ const ProfileSetup = () => {
       return;
     }
 
+    const controller = new AbortController();
+    setUsernameStatus('checking');
     const timer = setTimeout(() => {
-      checkUsernameAvailability(username);
+      checkUsernameAvailability(username, controller.signal);
     }, 350);
 
-    return () => clearTimeout(timer);
+    return () => { clearTimeout(timer); controller.abort(); };
   }, [username, profile?.username]);
 
   const handleSelectSuggestion = (sug) => {
     setUsername(sug);
-    checkUsernameAvailability(sug);
+
   };
 
   const handleSave = async () => {
@@ -487,9 +492,7 @@ const ProfileSetup = () => {
             type="button"
             onClick={() => {
               setName('Toufiq');
-              setUsername('toufiq_editor');
-              setEmail('toufiq@example.com');
-              setUsernameStatus('available');
+              if (!username) setUsername('editor_' + crypto.randomUUID().slice(0, 8));
               setProfession('Video Editor');
               setPrimaryRole('Lead Video Editor');
               setSecondaryRoles(['Short-Form Specialist', 'Motion Graphics Designer']);
@@ -548,9 +551,6 @@ const ProfileSetup = () => {
                   setUsername(e.target.value);
                   if (errors.username) setErrors((prev) => ({ ...prev, username: '' }));
                 }}
-                onBlur={() => {
-                  if (username) checkUsernameAvailability(username);
-                }}
                 placeholder="username"
                 className={`w-full bg-surface border rounded-xl pl-8 pr-10 py-2.5 text-sm text-text-primary placeholder:text-text-muted transition-colors focus:outline-none focus:ring-2 ${
                   usernameStatus === 'available'
@@ -579,7 +579,8 @@ const ProfileSetup = () => {
                 ✓ Username available
               </p>
             )}
-            {(usernameStatus === 'taken' || errors.username) && (
+            {usernameStatus === 'error' && <p role="status" className="text-xs mt-2">{usernameMessage}</p>}
+            {(usernameStatus === 'taken' || usernameStatus === 'invalid' || errors.username) && (
               <p className="text-xs text-rose-500 font-medium mt-1.5 flex items-center gap-1">
                 {errors.username || usernameMessage || '✕ Username already taken. Please try a different username.'}
               </p>

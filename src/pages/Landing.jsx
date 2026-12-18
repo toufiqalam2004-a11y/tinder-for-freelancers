@@ -423,7 +423,7 @@ export default function Landing() {
     if (downloadState.status === 'downloading') return;
 
     // Verify APK configuration exists and is not empty
-    if (!APK_CONFIG || !APK_CONFIG.url || !APK_CONFIG.url.trim()) {
+    if (!APK_CONFIG?.available || !APK_CONFIG.url || !APK_CONFIG.url.trim()) {
       setDownloadState({
         activeButton: buttonType,
         status: 'error',
@@ -444,7 +444,7 @@ export default function Landing() {
     try {
       // 1. Verify availability of the APK file before triggering download
       const headCheck = await fetch(APK_CONFIG.url, { method: 'HEAD' }).catch(() => null);
-      if (headCheck && !headCheck.ok && headCheck.status === 404) {
+      if (!headCheck?.ok || headCheck.headers.get('content-type')?.includes('text/html') || Number(headCheck.headers.get('content-length')) <= 1024) {
         throw new Error('Android APK coming soon / download currently unavailable.');
       }
 
@@ -639,6 +639,7 @@ export default function Landing() {
               </a>
               <div className="pt-2 border-t border-neutral-800 flex flex-col gap-2">
                 <button
+                  disabled={!APK_CONFIG.available}
                   onClick={() => {
                     setMobileMenuOpen(false);
                     handleDownloadApk('mobile');
@@ -646,7 +647,7 @@ export default function Landing() {
                   className="w-full py-2.5 rounded-xl font-bold text-white bg-gradient-to-r from-[#E11D48] to-[#F43F6E] flex items-center justify-center gap-2 shadow-lg shadow-rose-900/40 active:scale-95"
                 >
                   <Download className="w-4 h-4" />
-                  <span>Download Android App (APK)</span>
+                  <span>{APK_CONFIG.available ? 'Download Android App' : 'Android app coming soon'}</span>
                 </button>
               </div>
             </motion.div>
@@ -705,9 +706,9 @@ export default function Landing() {
               {/* Button 2: Download Android App */}
               <button
                 onClick={() => handleDownloadApk('android')}
-                disabled={downloadState.status === 'downloading'}
+                disabled={!APK_CONFIG.available || downloadState.status === 'downloading'}
                 className="w-full sm:w-auto px-6 py-4 rounded-xl text-sm sm:text-base font-semibold text-neutral-200 bg-neutral-900/80 hover:bg-neutral-800 border border-neutral-700/80 hover:border-neutral-600 hover:-translate-y-0.5 active:translate-y-0.5 transition-all flex items-center justify-center gap-2.5 disabled:opacity-85"
-                title="Download Android APK"
+                title={APK_CONFIG.available ? 'Download Android APK' : 'Android app coming soon'}
               >
                 {downloadState.activeButton === 'android' && downloadState.status === 'downloading' ? (
                   <>
@@ -722,7 +723,7 @@ export default function Landing() {
                 ) : (
                   <>
                     <Smartphone className="w-4 h-4 text-rose-400" />
-                    <span>Download Android App</span>
+                    <span>{APK_CONFIG.available ? 'Download Android App' : 'Android app coming soon'}</span>
                     <Download className="w-4 h-4 text-neutral-400" />
                   </>
                 )}
@@ -1954,9 +1955,9 @@ export default function Landing() {
             {/* Button 2: Download Android App */}
             <button
               onClick={() => handleDownloadApk('android-bottom')}
-              disabled={downloadState.status === 'downloading'}
+              disabled={!APK_CONFIG.available || downloadState.status === 'downloading'}
               className="w-full sm:w-auto px-7 py-4 rounded-xl text-base font-semibold text-neutral-200 bg-neutral-900/90 hover:bg-neutral-800 border border-neutral-700/80 hover:border-neutral-600 hover:-translate-y-0.5 active:translate-y-0.5 transition-all flex items-center justify-center gap-2.5 disabled:opacity-85"
-              title="Download Android APK"
+              title={APK_CONFIG.available ? 'Download Android APK' : 'Android app coming soon'}
             >
               {downloadState.activeButton === 'android-bottom' && downloadState.status === 'downloading' ? (
                 <>
@@ -1971,7 +1972,7 @@ export default function Landing() {
               ) : (
                 <>
                   <Smartphone className="w-4 h-4 text-rose-400" />
-                  <span>Download Android App</span>
+                  <span>{APK_CONFIG.available ? 'Download Android App' : 'Android app coming soon'}</span>
                   <Download className="w-4 h-4 text-neutral-400" />
                 </>
               )}
