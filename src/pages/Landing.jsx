@@ -444,15 +444,14 @@ export default function Landing() {
     try {
       // 1. Verify availability of the APK file before triggering download
       const headCheck = await fetch(APK_CONFIG.url, { method: 'HEAD' }).catch(() => null);
-      if (!headCheck?.ok || headCheck.headers.get('content-type')?.includes('text/html') || Number(headCheck.headers.get('content-length')) <= 1024) {
+      if (!headCheck?.ok || headCheck.headers.get('content-type')?.includes('text/html') || (headCheck.headers.has('content-length') && Number(headCheck.headers.get('content-length')) < 1000000)) {
         throw new Error('Android APK coming soon / download currently unavailable.');
       }
 
       // 2. Trigger programmatic download without redirecting the user away
       const link = document.createElement('a');
       link.href = APK_CONFIG.url;
-      link.download = APK_CONFIG.fileName || 'app-release.apk';
-      link.setAttribute('target', '_blank');
+      link.download = 'TinderForFreelancers-' + APK_CONFIG.version + '.apk';
       link.rel = 'noopener noreferrer';
       document.body.appendChild(link);
       link.click();
@@ -647,7 +646,7 @@ export default function Landing() {
                   className="w-full py-2.5 rounded-xl font-bold text-white bg-gradient-to-r from-[#E11D48] to-[#F43F6E] flex items-center justify-center gap-2 shadow-lg shadow-rose-900/40 active:scale-95"
                 >
                   <Download className="w-4 h-4" />
-                  <span>{APK_CONFIG.available ? 'Download Android App' : 'Android app coming soon'}</span>
+                  <span>{APK_CONFIG.available ? 'Download Now' : 'Android app coming soon'}</span>
                 </button>
               </div>
             </motion.div>
@@ -708,7 +707,7 @@ export default function Landing() {
                 onClick={() => handleDownloadApk('android')}
                 disabled={!APK_CONFIG.available || downloadState.status === 'downloading'}
                 className="w-full sm:w-auto px-6 py-4 rounded-xl text-sm sm:text-base font-semibold text-neutral-200 bg-neutral-900/80 hover:bg-neutral-800 border border-neutral-700/80 hover:border-neutral-600 hover:-translate-y-0.5 active:translate-y-0.5 transition-all flex items-center justify-center gap-2.5 disabled:opacity-85"
-                title={APK_CONFIG.available ? 'Download Android APK' : 'Android app coming soon'}
+                title={APK_CONFIG.available ? 'Download Android App (APK)' : 'Android app coming soon'}
               >
                 {downloadState.activeButton === 'android' && downloadState.status === 'downloading' ? (
                   <>
@@ -723,13 +722,16 @@ export default function Landing() {
                 ) : (
                   <>
                     <Smartphone className="w-4 h-4 text-rose-400" />
-                    <span>{APK_CONFIG.available ? 'Download Android App' : 'Android app coming soon'}</span>
+                    <span>{APK_CONFIG.available ? 'Download Now' : 'Android app coming soon'}</span>
                     <Download className="w-4 h-4 text-neutral-400" />
                   </>
                 )}
               </button>
             </div>
 
+            <p className="mb-4 text-xs leading-5 text-neutral-400">
+              Android APK · v{APK_CONFIG.version} · Try sample jobs offline. Phone sign-in is currently unavailable.
+            </p>
             {/* Popup Blocked Graceful Fallback Notice */}
             {popupBlocked && (
               <div className="w-full sm:w-auto inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-300 text-xs mb-4">
@@ -1957,7 +1959,7 @@ export default function Landing() {
               onClick={() => handleDownloadApk('android-bottom')}
               disabled={!APK_CONFIG.available || downloadState.status === 'downloading'}
               className="w-full sm:w-auto px-7 py-4 rounded-xl text-base font-semibold text-neutral-200 bg-neutral-900/90 hover:bg-neutral-800 border border-neutral-700/80 hover:border-neutral-600 hover:-translate-y-0.5 active:translate-y-0.5 transition-all flex items-center justify-center gap-2.5 disabled:opacity-85"
-              title={APK_CONFIG.available ? 'Download Android APK' : 'Android app coming soon'}
+              title={APK_CONFIG.available ? 'Download Android App (APK)' : 'Android app coming soon'}
             >
               {downloadState.activeButton === 'android-bottom' && downloadState.status === 'downloading' ? (
                 <>
@@ -1972,7 +1974,7 @@ export default function Landing() {
               ) : (
                 <>
                   <Smartphone className="w-4 h-4 text-rose-400" />
-                  <span>{APK_CONFIG.available ? 'Download Android App' : 'Android app coming soon'}</span>
+                  <span>{APK_CONFIG.available ? 'Download Now' : 'Android app coming soon'}</span>
                   <Download className="w-4 h-4 text-neutral-400" />
                 </>
               )}
@@ -2010,7 +2012,7 @@ export default function Landing() {
           )}
 
           <p className="text-[11px] text-neutral-400 mt-4">
-            Direct APK download • Android 8.0+ supported • No credit card required
+            Android APK · v{APK_CONFIG.version} · Android 7–17 · Offline preview available while phone sign-in is unavailable
           </p>
         </div>
       </section>

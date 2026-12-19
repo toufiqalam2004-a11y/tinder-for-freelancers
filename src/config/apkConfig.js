@@ -5,11 +5,11 @@
  * Simply update the `url` property below.
  */
 export const APK_CONFIG = {
-  available: false,
+  available: true,
   fileName: 'app-release.apk',
   url: '/app-release.apk',
-  version: '1.0.0',
+  version: '1.1.0',
   label: 'Tinder for Freelancers APK',
   minAndroidVersion: 'Android 8.0+',
-  releaseDate: '2026-09-16',
+  releaseDate: '2026-12-19',
 };
